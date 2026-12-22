@@ -501,7 +501,7 @@ fun MineScreen(
             item(key = "mine-foot", contentType = "foot") {
                 Spacer(Modifier.height(18.dp))
                 Text(
-                    text = "ParcelDock · 取件码助手 v1.0.0",
+                    text = "ParcelDock · 取件码助手 v1.0.1",
                     style = Type.caption,
                     color = c.inkFaint,
                     modifier = Modifier.fillMaxWidth(),
@@ -632,7 +632,7 @@ private fun AuthorProfileCard(
             )
             Spacer(Modifier.height(2.dp))
             Text(
-                text = "ParcelDock v1.0.0 · 开源仓库",
+                text = "ParcelDock v1.0.1 · 开源仓库",
                 style = Type.caption.copy(fontWeight = FontWeight.Medium),
                 color = c.accent,
                 maxLines = 1,

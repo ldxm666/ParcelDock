@@ -29,6 +29,7 @@ data class AccountRow(
 data class ScreenIngestItem(
     val key: String,
     val pickupCode: String,
+    val trackingNo: String = "",
     val status: String,
     val matchedExisting: Boolean,
 )
@@ -861,13 +862,14 @@ class PickupDb(private val ctx: Context) : SQLiteOpenHelper(ctx, NAME, null, VER
                         ScreenIngestItem(
                             key = match.key,
                             pickupCode = p.pickupCode.ifEmpty { match.pickupCode },
-                            status = mergedStatus.ifEmpty { p.status.ifEmpty { "待取件" } },
+                            trackingNo = p.trackingNo.ifEmpty { match.trackingNo },
+                            status = mergedStatus.ifEmpty { p.status.ifEmpty { if (p.pickupCode.isNotEmpty() || match.pickupCode.isNotEmpty()) "待取件" else "运输中" } },
                             matchedExisting = true,
                         )
                     )
                 } else {
                     createdScreenRow = true
-                    val effectiveStatus = p.status.ifEmpty { "待取件" }
+                    val effectiveStatus = p.status.ifEmpty { if (p.pickupCode.isNotEmpty()) "待取件" else "运输中" }
                     val effectiveTs = if (p.updatedAt > 0L) p.updatedAt else now
                     val cv = ContentValues().apply {
                         put("pkey", p.key)
@@ -902,6 +904,7 @@ class PickupDb(private val ctx: Context) : SQLiteOpenHelper(ctx, NAME, null, VER
                         ScreenIngestItem(
                             key = p.key,
                             pickupCode = p.pickupCode,
+                            trackingNo = p.trackingNo,
                             status = effectiveStatus,
                             matchedExisting = false,
                         )

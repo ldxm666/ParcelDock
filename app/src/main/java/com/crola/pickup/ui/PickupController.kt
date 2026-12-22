@@ -10,7 +10,7 @@ import androidx.compose.runtime.setValue
 import com.crola.pickup.model.Apps
 import com.crola.pickup.model.ModuleConfig
 import com.crola.pickup.model.Parcel
-import com.crola.pickup.standalone.cainiao.CainiaoMtopBridge
+import com.crola.pickup.standalone.cainiao.CainiaoOutbound
 import com.crola.pickup.standalone.pdd.PddStandalone
 import com.crola.pickup.store.AccountRow
 import com.crola.pickup.store.CredentialRow
@@ -140,7 +140,7 @@ class PickupController(
             return OutboundCodeInfo(
                 channel = OutboundChannel.CAINIAO,
                 code = "",
-                sourceLabel = "未获取",
+                sourceLabel = if (credentials.any { it.app == Apps.CAINIAO && it.token.isNotEmpty() }) "同步中" else "未登录",
             )
         }
 
@@ -347,12 +347,17 @@ class PickupController(
 
             OutboundChannel.CAINIAO -> {
                 if (config.cainiaoCustomOutbound.isNotEmpty()) return
+                val hasCred = credentials.any { it.app == Apps.CAINIAO && it.token.isNotEmpty() }
                 val missing = config.cainiaoIdentityCode.isEmpty()
-                val expiringSoon = config.cainiaoIdentityExpireAt in 1L..(now + 60_000L)
+                val expiringSoon = if (hasCred) {
+                    config.cainiaoIdentityExpireAt <= now + 90_000L
+                } else {
+                    config.cainiaoIdentityExpireAt in 1L..(now + 90_000L)
+                }
                 if (!force && !missing && !expiringSoon) return
-                if (!force && now - lastAutoCainiaoFetchMs < 60_000L) return
+                if (!force && now - lastAutoCainiaoFetchMs < 25_000L) return
                 lastAutoCainiaoFetchMs = now
-                refreshCainiaoOutbound(ctx, timeoutMs = 5_000L)
+                refreshCainiaoOutbound(ctx, allowBrokerFallback = !hasCred, brokerTimeoutMs = 3_000L)
             }
         }
     }
@@ -376,20 +381,35 @@ class PickupController(
         }
     }
 
-    /** Calls the in-app Cainiao MTOP broker to refresh the 20-char global identity code. */
-    suspend fun refreshCainiaoOutbound(ctx: Context, timeoutMs: Long = 10_000L): String {
+    /**
+     * Fetches Cainiao's 20-char global station outbound barcode directly from the user's saved
+     * Taobao/Cainiao login state (no Cainiao App background process needed), with local offline
+     * TOTP and optional broker fallback.
+     */
+    suspend fun refreshCainiaoOutbound(
+        ctx: Context,
+        allowBrokerFallback: Boolean = true,
+        brokerTimeoutMs: Long = 3_500L,
+    ): String {
         if (refreshingCainiaoCode) return "正在同步菜鸟出库码…"
         refreshingCainiaoCode = true
         return try {
-            val reply = withContext(Dispatchers.IO) {
-                CainiaoMtopBridge.fetchIdentityCode(ctx.applicationContext, timeoutMs = timeoutMs)
+            val preferredUid = selectedUid?.takeIf { u ->
+                accounts.any { it.uid == u && it.app == Apps.CAINIAO }
+            }
+            val res = withContext(Dispatchers.IO) {
+                CainiaoOutbound.fetchIdentityCode(
+                    ctx = ctx.applicationContext,
+                    preferredUid = preferredUid,
+                    allowBrokerFallback = allowBrokerFallback,
+                    brokerTimeoutMs = brokerTimeoutMs,
+                )
             }
             refresh(initial = false, silent = true)
-            when {
-                reply == null -> "未收到菜鸟响应，请先打开菜鸟 App 保持后台运行"
-                reply.ok && config.cainiaoIdentityCode.isNotEmpty() -> "已更新菜鸟出库码"
-                reply.ok -> "菜鸟返回空出库码，请确认已开启身份码授权"
-                else -> "同步失败：${reply.ret.ifEmpty { reply.msg }.take(40)}"
+            if (res.ok && res.code.isNotEmpty()) {
+                if (res.source == "offline_totp") "已离线生成菜鸟出库码" else "已更新菜鸟出库码"
+            } else {
+                "获取失败：${res.error.ifEmpty { "请先登录菜鸟/淘宝" }.take(44)}"
             }
         } finally {
             refreshingCainiaoCode = false

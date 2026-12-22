@@ -174,9 +174,8 @@ private fun QuickOutboundOverlay(
     LaunchedEffect(controller.loading, channel) {
         if (!controller.loading) {
             controller.ensureOutboundFresh(context, channel)
-            if (channel == OutboundChannel.CAINIAO) {
-                controller.ensureOutboundFresh(context, OutboundChannel.PDD)
-            }
+            val other = if (channel == OutboundChannel.CAINIAO) OutboundChannel.PDD else OutboundChannel.CAINIAO
+            controller.ensureOutboundFresh(context, other)
         }
     }
 
@@ -333,7 +332,7 @@ private fun QuickOutboundOverlay(
                                     text = if (channel == OutboundChannel.PDD) {
                                         "暂无拼多多出库码，点右上角刷新或先登录拼多多"
                                     } else {
-                                        "暂无菜鸟出库码，打开菜鸟 App 后点右上角刷新"
+                                        "暂无菜鸟出库码，点右上角刷新或先登录菜鸟/淘宝"
                                     },
                                     style = Type.caption,
                                     color = Color(0xFF666666),

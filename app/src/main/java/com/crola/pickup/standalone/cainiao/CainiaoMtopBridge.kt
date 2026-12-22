@@ -114,10 +114,45 @@ object CainiaoMtopBridge {
 
     /**
      * Fetches the user's 出库码 / 身份码 (Cainiao identity code, shown at the station).
-     * Params copied from the app's own call: {"appName":"GUOGUO","verifyVersion":"V2"}.
-     * Result saved to config cainiao_identity_code / cainiao_identity_expire.
+     * Prefers built-in login-state H5 fetch ([CainiaoOutbound]) + local offline TOTP, falling
+     * back to the in-app Cainiao MTOP broker only if needed.
      */
     fun fetchIdentityCode(ctx: Context, timeoutMs: Long = 25_000L): Reply? {
+        val out = CainiaoOutbound.fetchIdentityCode(
+            ctx = ctx,
+            allowBrokerFallback = true,
+            brokerTimeoutMs = timeoutMs,
+        )
+        return if (out.ok && out.code.isNotEmpty()) {
+            Reply(
+                id = "standalone",
+                via = out.source.ifEmpty { "h5_mini_app" },
+                ret = "SUCCESS",
+                msg = "",
+                data = JSONObject().put(
+                    "model",
+                    JSONObject()
+                        .put("identityCode", out.code)
+                        .put("expireTime", out.expireAtMs),
+                ),
+                raw = "via=${out.source} ret=SUCCESS",
+            )
+        } else if (out.error.isNotEmpty()) {
+            Reply(
+                id = "standalone",
+                via = "h5_mini_app",
+                ret = "FAIL",
+                msg = out.error,
+                data = null,
+                raw = "via=h5_mini_app ret=FAIL msg=${out.error}",
+            )
+        } else {
+            null
+        }
+    }
+
+    /** Direct in-app MTOP broker fallback (`mtop.cainiao.nbpickup.identitycode.get.cn`). */
+    fun fetchIdentityCodeViaBroker(ctx: Context, timeoutMs: Long = 10_000L): Reply? {
         val data = JSONObject().apply {
             put("appName", "GUOGUO")
             put("verifyVersion", "V2")
@@ -125,22 +160,38 @@ object CainiaoMtopBridge {
         val r = request(ctx, "mtop.cainiao.nbpickup.identitycode.get.cn", data, timeoutMs = timeoutMs) ?: return null
         if (r.ok) {
             val model = r.data?.optJSONObject("model")
-            val code = model?.optString("identityCode").orEmpty()
+            val code = model?.optString("identityCode").orEmpty().trim()
             if (code.isNotEmpty()) {
                 val db = PickupDb.get(ctx)
                 val expireRaw = model?.optString("expireTime").orEmpty()
-                db.setConfig("cainiao_identity_code", code)
-                db.setConfig("cainiao_identity_expire", expireRaw)
-                val sec = expireRaw.toLongOrNull()
-                if (sec != null && sec > 0L) {
-                    val expireAt = if (sec > 1_000_000_000_000L) sec
-                    else if (sec > 1_000_000_000L) sec * 1000L
-                    else System.currentTimeMillis() + sec * 1000L
-                    db.setConfig("cainiao_identity_expire_at", expireAt.toString())
-                }
+                val expireAt = CainiaoOutbound.parseExpireAtMs(expireRaw)
+                CainiaoOutbound.saveIdentityCode(
+                    ctx = ctx,
+                    db = db,
+                    code = code,
+                    expireAtMs = expireAt,
+                    expireRaw = expireRaw,
+                    source = "broker",
+                )
             }
         }
         return r
+    }
+
+    /** Opportunistically caches Cainiao's offline TOTP seed via the broker while Cainiao is awake. */
+    fun tryCacheOfflineSeedViaBroker(ctx: Context, timeoutMs: Long = 2_500L): Boolean {
+        val data = JSONObject().apply {
+            put("codeType", "B")
+            put("channel", "GUOGUO")
+            put("verifyVersion", "V2")
+        }
+        val r = request(ctx, "mtop.cainiao.nbpickup.native.identitycode.get.cn", data, timeoutMs = timeoutMs)
+            ?: return false
+        if (!r.ok) return false
+        val model = r.data?.optJSONObject("model") ?: return false
+        val seed = CainiaoTotpGenerator.OfflineSeed.fromApiModel(model) ?: return false
+        CainiaoOutbound.saveOfflineSeed(PickupDb.get(ctx), seed)
+        return true
     }
 
     /** Fetches pickup codes for the phone number bound to this account at one station. */
@@ -198,45 +249,77 @@ object CainiaoMtopBridge {
     )
 
     /**
-     * Queries bound self/family pickup phone numbers via the in-app Cainiao MTOP broker
-     * (`mtop.cainiao.guoguouser.mobile.self.cn` + `relation.info.list4.cn`), gracefully falling
-     * back to the logged-in Cainiao account's phone if Cainiao App isn't running in background.
+     * Queries bound self/family pickup phone numbers directly via saved Taobao/Cainiao H5 login
+     * (`mtop.cainiao.guoguouser.mobile.self` + `mtop.cainiao.guoguouser.relation.info.list3`)
+     * without requiring the Cainiao App in background; falls back to the in-app broker if needed.
      */
-    fun fetchBoundMobiles(ctx: Context, timeoutMs: Long = 6_000L): BoundMobileResult {
+    fun fetchBoundMobiles(ctx: Context, timeoutMs: Long = 4_000L): BoundMobileResult {
         val items = LinkedHashMap<String, CainiaoBoundMobile>()
-        var brokerReplied = false
-        val selfReply = request(ctx, "mtop.cainiao.guoguouser.mobile.self.cn", JSONObject(), timeoutMs = timeoutMs)
-        if (selfReply != null) {
-            brokerReplied = true
-            if (selfReply.ok && selfReply.data != null) {
-                extractMobiles(selfReply.data, defaultPrimary = true, removable = false, out = items)
-            }
-        }
-        if (brokerReplied) {
-            val relReply = request(ctx, "mtop.cainiao.guoguouser.relation.info.list4.cn", JSONObject(), timeoutMs = timeoutMs)
-            if (relReply != null && relReply.ok && relReply.data != null) {
-                extractMobiles(relReply.data, defaultPrimary = false, removable = true, out = items)
-            }
-        }
-        // Always include the logged-in Cainiao account's known login phone as fallback.
         val db = PickupDb.get(ctx)
+        var syncedOnline = false
+
+        // 1. Primary path: direct H5 query via saved Taobao/Cainiao login cookies.
+        for (row in db.credentials("cainiao").sortedByDescending { it.updatedAt }) {
+            val cookies = CainiaoCredential.parse(row.token)
+            val auth = TaobaoAuth.from(cookies)
+            if (!auth.hasLogin) continue
+            val client = MtopClient(auth.cookieHeader)
+            val selfRes = runCatching {
+                client.call("mtop.cainiao.guoguouser.mobile.self", "1.0", JSONObject())
+            }.getOrNull()
+            if (selfRes != null && selfRes.ok) {
+                syncedOnline = true
+                extractMobiles(selfRes.json?.optJSONObject("data"), defaultPrimary = true, removable = false, out = items)
+            }
+            val relRes = runCatching {
+                client.call("mtop.cainiao.guoguouser.relation.info.list3", "1.0", JSONObject())
+            }.getOrNull()
+            if (relRes != null && relRes.ok) {
+                syncedOnline = true
+                extractMobiles(relRes.json?.optJSONObject("data"), defaultPrimary = false, removable = true, out = items)
+            }
+            if (syncedOnline) break
+        }
+
+        // 2. Fallback path: in-app Cainiao MTOP broker when H5 login state isn't available.
+        var brokerReplied = false
+        if (!syncedOnline) {
+            val selfReply = request(ctx, "mtop.cainiao.guoguouser.mobile.self.cn", JSONObject(), timeoutMs = timeoutMs)
+            if (selfReply != null) {
+                brokerReplied = true
+                if (selfReply.ok && selfReply.data != null) {
+                    extractMobiles(selfReply.data, defaultPrimary = true, removable = false, out = items)
+                }
+            }
+            if (brokerReplied) {
+                val relReply = request(ctx, "mtop.cainiao.guoguouser.relation.info.list4.cn", JSONObject(), timeoutMs = timeoutMs)
+                if (relReply != null && relReply.ok && relReply.data != null) {
+                    extractMobiles(relReply.data, defaultPrimary = false, removable = true, out = items)
+                }
+            }
+        }
+
+        // 3. Always include the logged-in Cainiao account's known login phone as fallback.
         for (acc in db.accounts().filter { it.app == "cainiao" && it.phone.isNotBlank() }) {
             val key = acc.phone.filter { it.isDigit() }.takeLast(4).ifEmpty { acc.phone }
             if (!items.containsKey(key)) {
                 items[key] = CainiaoBoundMobile(
                     id = acc.phone,
-                    maskedPhone = acc.phone,
+                    maskedPhone = maskPhone(acc.phone),
                     alias = acc.label.ifEmpty { "登录号码" },
                     isPrimary = true,
                     removable = false,
                 )
             }
         }
-        val hint = if (brokerReplied) "" else "菜鸟 App 未在后台运行，当前仅展示已记录号码；打开菜鸟后刷新可同步全部亲友绑定号"
+        val hint = when {
+            syncedOnline || brokerReplied -> ""
+            else -> "请先在「我的 → 菜鸟登录」完成登录，即可直接同步全部绑定手机号"
+        }
         return BoundMobileResult(
-            ok = items.isNotEmpty() || brokerReplied,
+            ok = items.isNotEmpty() || syncedOnline || brokerReplied,
             list = items.values.toList(),
-            viaBroker = brokerReplied,
+            viaBroker = syncedOnline || brokerReplied,
             hint = hint,
         )
     }
@@ -281,6 +364,16 @@ object CainiaoMtopBridge {
         return if (r.ok) true to "已解绑" else false to (r.msg.ifEmpty { r.ret }.ifEmpty { "解绑失败" })
     }
 
+    private fun maskPhone(raw: String): String {
+        val trimmed = raw.trim()
+        val digits = trimmed.filter { it.isDigit() }
+        return if (digits.length == 11 && trimmed.all { it.isDigit() || it == ' ' || it == '-' }) {
+            "${digits.substring(0, 3)}****${digits.substring(7)}"
+        } else {
+            trimmed
+        }
+    }
+
     private fun extractMobiles(
         node: Any?,
         defaultPrimary: Boolean,
@@ -289,22 +382,28 @@ object CainiaoMtopBridge {
     ) {
         when (node) {
             is JSONObject -> {
-                val phone = listOf("mobile", "maskMobile", "maskedMobile", "phone", "displayMobile", "mobileNo")
+                val phone = listOf("mobile", "userMobile", "maskMobile", "maskedMobile", "phone", "displayMobile", "mobileNo")
                     .firstNotNullOfOrNull { k -> node.optString(k).trim().takeIf { it.length >= 7 && it != "null" } }
                 if (phone != null) {
                     val key = phone.filter { it.isDigit() }.takeLast(4).ifEmpty { phone }
-                    val alias = listOf("remark", "nick", "relUserRemark", "alias", "tagName")
+                    val alias = listOf("remark", "tip", "userNick", "nick", "relUserRemark", "alias", "tagName")
                         .firstNotNullOfOrNull { k -> node.optString(k).trim().takeIf { it.isNotEmpty() && it != "null" } }
                         .orEmpty()
                     val id = node.optString("id").ifEmpty { node.optString("mobileId").ifEmpty { phone } }
-                    val primary = defaultPrimary || node.optBoolean("isSelf", false) || node.optBoolean("primary", false)
-                    out[key] = CainiaoBoundMobile(
-                        id = id,
-                        maskedPhone = phone,
-                        alias = alias,
-                        isPrimary = primary,
-                        removable = removable && !primary,
-                    )
+                    val primary = defaultPrimary || node.optBoolean("isSelf", false) ||
+                        node.optBoolean("primary", false) || node.optInt("rType", 0) == 1
+                    val existing = out[key]
+                    if (existing == null || (!existing.isPrimary && primary)) {
+                        out[key] = CainiaoBoundMobile(
+                            id = id,
+                            maskedPhone = maskPhone(phone),
+                            alias = alias.ifEmpty { existing?.alias.orEmpty() },
+                            isPrimary = primary,
+                            removable = removable && !primary,
+                        )
+                    } else if (existing.alias.isEmpty() && alias.isNotEmpty()) {
+                        out[key] = existing.copy(alias = alias)
+                    }
                 }
                 val keys = node.keys()
                 while (keys.hasNext()) {

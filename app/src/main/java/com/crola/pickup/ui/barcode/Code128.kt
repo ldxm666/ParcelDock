@@ -451,7 +451,7 @@ fun GlobalOutboundCard(
                         )
                         Text(
                             text = if (channel == OutboundChannel.CAINIAO) {
-                                "保持菜鸟后台运行后点同步，或手动录入"
+                                "已登录菜鸟/淘宝可自动同步，与拼多多出库码独立"
                             } else {
                                 "已登录拼多多可自动同步，与菜鸟出库码独立"
                             },
@@ -746,7 +746,7 @@ fun EditOutboundCodeDialog(
                             Box {
                                 if (text.isEmpty()) {
                                     Text(
-                                        text = if (channel == OutboundChannel.CAINIAO) "如 CS80..." else "输入或粘贴条码号",
+                                        text = if (channel == OutboundChannel.CAINIAO) "如 CS20... / CS80..." else "输入或粘贴条码号",
                                         style = Type.mono.copy(fontSize = 14.sp),
                                         color = c.inkFaint,
                                     )

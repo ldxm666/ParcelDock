@@ -5,6 +5,7 @@ import android.util.Log
 import com.crola.pickup.live.LiveActivityManager
 import com.crola.pickup.standalone.cainiao.CainiaoCredential
 import com.crola.pickup.standalone.cainiao.CainiaoFetcher
+import com.crola.pickup.standalone.cainiao.CainiaoOutbound
 import com.crola.pickup.standalone.cainiao.TaobaoAuth
 import com.crola.pickup.standalone.pdd.PddStandalone
 import com.crola.pickup.store.IngestHandler
@@ -127,6 +128,14 @@ object AutoFetch {
             }
             refreshed += ok
             summary.append(" cainiao=").append(cnCreds.size).append("acct/").append(written).append("written")
+            val nowMs = System.currentTimeMillis()
+            val needCnCode = cfg.cainiaoCustomOutbound.isEmpty() && (
+                cfg.cainiaoIdentityCode.isEmpty() ||
+                    cfg.cainiaoIdentityExpireAt in 1L..(nowMs + 5 * 60_000L)
+                )
+            if (needCnCode) {
+                runCatching { CainiaoOutbound.fetchIdentityCode(ctx, allowBrokerFallback = false) }
+            }
         }
 
         if (refreshed > 0 || pruned > 0) {

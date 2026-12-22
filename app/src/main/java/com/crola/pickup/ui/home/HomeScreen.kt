@@ -223,13 +223,12 @@ fun HomeScreen(
         }
     }
 
-    // Automatically fetch/renew PDD (and Cainiao when needed) outbound identity code — zero manual entry.
+    // Automatically fetch/renew both Cainiao and PDD outbound identity codes directly from saved login state.
     LaunchedEffect(loading, outboundChannel, controller.credentials) {
         if (!loading) {
-            controller.ensureOutboundFresh(context, OutboundChannel.PDD)
-            if (outboundChannel == OutboundChannel.CAINIAO) {
-                controller.ensureOutboundFresh(context, OutboundChannel.CAINIAO)
-            }
+            controller.ensureOutboundFresh(context, outboundChannel)
+            val other = if (outboundChannel == OutboundChannel.CAINIAO) OutboundChannel.PDD else OutboundChannel.CAINIAO
+            controller.ensureOutboundFresh(context, other)
         }
     }
 

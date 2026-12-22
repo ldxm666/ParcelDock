@@ -57,7 +57,7 @@ object IngestHandler {
     fun dispatch(ctx: Context, payload: String?) {
         val db = PickupDb.get(ctx)
         val res = ingest(db, payload)
-        if (res.getInt("parcels", 0) > 0) {
+        if (res.getInt("parcels", 0) > 0 || res.getBoolean("identityUpdated", false)) {
             notifyDataChanged(ctx)
         }
     }
@@ -65,7 +65,7 @@ object IngestHandler {
     fun handle(ctx: Context, payload: String?): Bundle {
         val db = PickupDb.get(ctx)
         val res = ingest(db, payload)
-        if (res.getInt("parcels", 0) > 0) {
+        if (res.getInt("parcels", 0) > 0 || res.getBoolean("identityUpdated", false)) {
             notifyDataChanged(ctx)
         }
         return res
@@ -93,10 +93,13 @@ object IngestHandler {
             val appCookie = root.optString("appCookie")
             val appMeta = root.optString("appMeta")
             val appHeaders = root.optString("appHeaders")
+            val cainiaoIdentityJson = root.optString("cainiaoIdentityJson")
             val hasDeviceEnv = etag.isNotEmpty() || lat.isNotEmpty() || cookie.isNotEmpty() ||
                 deviceId.isNotEmpty() || ua.isNotEmpty() || xPddInfo.isNotEmpty() || xAppUi.isNotEmpty() ||
                 headersJson.isNotEmpty() || accessToken.isNotEmpty() ||
-                appCookie.isNotEmpty() || appMeta.isNotEmpty() || appHeaders.isNotEmpty()
+                appCookie.isNotEmpty() || appMeta.isNotEmpty() || appHeaders.isNotEmpty() ||
+                cainiaoIdentityJson.isNotEmpty()
+            var identityUpdated = false
             if (app == Apps.PDD && hasDeviceEnv) {
                 if (etag.isNotEmpty()) db.setConfig("pdd_etag", etag)
                 if (lat.isNotEmpty()) db.setConfig("pdd_lat", lat)
@@ -112,6 +115,9 @@ object IngestHandler {
                 if (appCookie.isNotEmpty()) db.setConfig("cainiao_app_cookie", appCookie)
                 if (appMeta.isNotEmpty()) db.setConfig("cainiao_app_meta", appMeta)
                 if (appHeaders.isNotEmpty()) db.setConfig("cainiao_app_headers", appHeaders)
+                if (cainiaoIdentityJson.isNotEmpty()) {
+                    identityUpdated = savePassiveCainiaoIdentity(db, cainiaoIdentityJson)
+                }
             }
             var uid = root.optString("uid")
             // Normalize the standalone-login prefix so hook captures and standalone
@@ -131,7 +137,10 @@ object IngestHandler {
             }
             if (uid.isEmpty()) {
                 if ((app == Apps.PDD || app == Apps.CAINIAO) && hasDeviceEnv) {
-                    return Bundle().apply { putBoolean("ok", true) }
+                    return Bundle().apply {
+                        putBoolean("ok", true)
+                        putBoolean("identityUpdated", identityUpdated)
+                    }
                 }
                 return Bundle().apply { putBoolean("ok", false); putString("error", "no uid") }
             }
@@ -165,9 +174,65 @@ object IngestHandler {
                 }
             }
             val n = db.upsertParcels(parcels)
-            Bundle().apply { putBoolean("ok", true); putInt("parcels", n) }
+            Bundle().apply {
+                putBoolean("ok", true)
+                putInt("parcels", n)
+                putBoolean("identityUpdated", identityUpdated)
+            }
         } catch (t: Throwable) {
             Bundle().apply { putBoolean("ok", false); putString("error", t.toString()) }
+        }
+    }
+
+    /** Persists passively captured Cainiao identity code / offline TOTP seed without UI/standalone deps. */
+    private fun savePassiveCainiaoIdentity(db: PickupDb, raw: String): Boolean {
+        return try {
+            val o = JSONObject(raw)
+            var changed = false
+            val now = System.currentTimeMillis()
+            val code = o.optString("identityCode", "").trim()
+            if (code.startsWith("CS", ignoreCase = true) && code.length in 14..26) {
+                db.setConfig("cainiao_identity_code", code)
+                val expRaw = o.optString("expireTime", "").trim()
+                val expNum = expRaw.toLongOrNull() ?: o.optLong("expireTime", 0L)
+                val expAt = when {
+                    expNum > 1_000_000_000_000L -> expNum
+                    expNum > 1_000_000_000L -> expNum * 1000L
+                    expNum > 0L -> now + expNum.coerceAtLeast(60L) * 1000L
+                    else -> now + 25L * 60L * 1000L
+                }
+                db.setConfig("cainiao_identity_expire", expRaw.ifEmpty { expAt.toString() })
+                db.setConfig("cainiao_identity_expire_at", expAt.toString())
+                db.setConfig("cainiao_identity_source", "hook_passive")
+                changed = true
+            }
+            val secret = o.optString("finalKeyStr", "").trim()
+            val userIndex = o.optString("userIndex", "").trim().toLongOrNull() ?: o.optLong("userIndex", 0L)
+            if (secret.isNotEmpty() && userIndex > 0L) {
+                val periodSec = o.optLong("periodSec", 600L).let { if (it > 0L) it else 600L }
+                val digits = o.optInt("digits", 6).let { if (it in 4..8) it else 6 }
+                val codeType = o.optString("codeType", "B").trim().uppercase().take(1).ifEmpty { "B" }
+                val expRaw = o.optString("expireTime", "").trim().toLongOrNull() ?: o.optLong("expireTime", 0L)
+                val expAt = when {
+                    expRaw > 1_000_000_000_000L -> expRaw
+                    expRaw > 1_000_000_000L -> expRaw * 1000L
+                    expRaw > 0L -> now + expRaw * 1000L
+                    else -> now + 7L * 24L * 3600L * 1000L
+                }
+                val seedJson = JSONObject().apply {
+                    put("userIndex", userIndex)
+                    put("secret", secret)
+                    put("periodSec", periodSec)
+                    put("digits", digits)
+                    put("codeType", codeType)
+                    put("expireAtMs", expAt)
+                }.toString()
+                db.setConfig("cainiao_totp_seed", seedJson)
+                changed = true
+            }
+            changed
+        } catch (_: Throwable) {
+            false
         }
     }
 

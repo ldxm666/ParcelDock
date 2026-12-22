@@ -398,7 +398,7 @@ private fun ConfigSheetContent(controller: PickupController, onDismiss: () -> Un
 
         Spacer(Modifier.height(8.dp))
         Text(
-            text = "取件码助手 1.0.0 · libxposed API 102",
+            text = "取件码助手 1.0.1 · libxposed API 102",
             style = Type.caption,
             color = c.inkFaint,
             modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp),

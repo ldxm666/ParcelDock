@@ -41,6 +41,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 import com.crola.pickup.standalone.cainiao.CainiaoCookies
 import com.crola.pickup.standalone.cainiao.CainiaoCredential
 import com.crola.pickup.standalone.cainiao.CainiaoFetcher
+import com.crola.pickup.standalone.cainiao.CainiaoOutbound
 import com.crola.pickup.standalone.cainiao.TaobaoAuth
 import com.crola.pickup.store.CredentialRow
 import com.crola.pickup.store.PickupDb
@@ -138,6 +139,8 @@ private fun CainiaoStandaloneScreen(app: Context, onBack: () -> Unit) {
                     db.upsertAccount("cainiao", auth.uid, auth.label, "", now)
                     lastSavedUid[0] = auth.uid
                     Log.d(LOG_TAG, "credential saved uid=${auth.uid} label=${auth.label} cookies=${auth.cookies.size}")
+                    // Automatically fetch Cainiao outbound barcode right after login.
+                    runCatching { CainiaoOutbound.fetchIdentityCode(app, preferredUid = auth.uid, allowBrokerFallback = false) }
                 } catch (_: Throwable) {
                 }
             }
@@ -194,6 +197,15 @@ private fun CainiaoStandaloneScreen(app: Context, onBack: () -> Unit) {
                 resultText = "已切换到 ${row.label.ifEmpty { row.uid }}（${cookies.size} 个 cookie）。"
                 resultTone = Tone.SUCCESS
                 refreshSessionStatus(persist = false)
+                withContext(Dispatchers.IO) {
+                    runCatching {
+                        CainiaoOutbound.fetchIdentityCode(
+                            ctx = app,
+                            preferredUid = row.uid,
+                            allowBrokerFallback = false,
+                        )
+                    }
+                }
             }
         }
     }
@@ -260,6 +272,13 @@ private fun CainiaoStandaloneScreen(app: Context, onBack: () -> Unit) {
                         val now = System.currentTimeMillis()
                         if (outcome.auth.hasLogin) {
                             db.upsertAccount("cainiao", outcome.auth.uid, outcome.auth.label, "", now)
+                            runCatching {
+                                CainiaoOutbound.fetchIdentityCode(
+                                    ctx = app,
+                                    preferredUid = outcome.auth.uid,
+                                    allowBrokerFallback = false,
+                                )
+                            }
                         }
                         if (outcome.parcels.isNotEmpty()) {
                             written = db.upsertParcels(outcome.parcels)
@@ -348,6 +367,13 @@ private fun CainiaoStandaloneScreen(app: Context, onBack: () -> Unit) {
                         val now = System.currentTimeMillis()
                         if (outcome.auth.hasLogin) {
                             db.upsertAccount("cainiao", outcome.auth.uid, outcome.auth.label, "", now)
+                            runCatching {
+                                CainiaoOutbound.fetchIdentityCode(
+                                    ctx = app,
+                                    preferredUid = outcome.auth.uid,
+                                    allowBrokerFallback = false,
+                                )
+                            }
                         }
                         if (outcome.parcels.isNotEmpty()) {
                             written = db.upsertParcels(outcome.parcels)
@@ -362,6 +388,13 @@ private fun CainiaoStandaloneScreen(app: Context, onBack: () -> Unit) {
                         "列表接口不可用（${outcome.ret.take(70)}）"
                     }
                     lines.add("$name：$countText · $listText · 写入 $written 条")
+                }
+                // Keep Cainiao outbound identity barcode warm directly from saved cookies.
+                val idRes = runCatching {
+                    CainiaoOutbound.fetchIdentityCode(app, allowBrokerFallback = false)
+                }.getOrNull()
+                if (idRes != null && idRes.ok) {
+                    lines.add("菜鸟出库码：已内置同步")
                 }
                 lines to totalWritten
             }

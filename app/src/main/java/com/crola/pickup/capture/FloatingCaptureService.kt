@@ -159,7 +159,7 @@ class FloatingCaptureService : Service() {
                 } else {
                     showResultPill(
                         title = "悬浮识码已开启",
-                        subtitle = "点击悬浮球即可截取当前屏幕取件码",
+                        subtitle = "点击悬浮球即可截取取件码或快递单号",
                         accent = COLOR_ACCENT,
                         openParcelKey = null,
                         durationMs = 2600L,
@@ -329,21 +329,28 @@ class FloatingCaptureService : Service() {
         updateBubbleAppearance(ready = true, scanning = true)
         ocrExecutor.execute {
             try {
-                val lines = try {
+                val bmpHeight = bitmap.height
+                val rawLines = try {
                     recognizer.recognize(bitmap)
                 } finally {
                     if (!bitmap.isRecycled) bitmap.recycle()
                 }
+                // Strip the top status bar (clock, 5G, battery, notification timestamps) to prevent OCR noise.
+                val statusBarCutoff = (bmpHeight * 0.042f).toInt()
+                val lines = rawLines.filter { it.bottom <= 0 || it.bottom >= statusBarCutoff }
                 val parsed = ScreenPickupParser.parse(lines)
                 val db = PickupDb.get(applicationContext)
 
                 var updatedOutboundLabel = ""
                 if (parsed.cainiaoOutboundCode.isNotEmpty()) {
-                    db.setConfig("cainiao_custom_outbound", parsed.cainiaoOutboundCode)
+                    db.setConfig("cainiao_identity_code", parsed.cainiaoOutboundCode)
+                    db.setConfig("cainiao_identity_expire_at", (System.currentTimeMillis() + 25L * 60L * 1000L).toString())
+                    db.setConfig("cainiao_identity_source", "screen_ocr")
                     updatedOutboundLabel = "菜鸟出库码"
                 }
                 if (parsed.pddOutboundCode.isNotEmpty()) {
-                    db.setConfig("pdd_outbound_code", parsed.pddOutboundCode)
+                    db.setConfig("pdd_identity_code", parsed.pddOutboundCode)
+                    db.setConfig("pdd_identity_expire_at", (System.currentTimeMillis() + 5L * 60L * 1000L).toString())
                     updatedOutboundLabel = if (updatedOutboundLabel.isEmpty()) "拼多多出库码" else "出库码"
                 }
 
@@ -386,28 +393,53 @@ class FloatingCaptureService : Service() {
         if (ingest != null && ingest.items.isNotEmpty()) {
             val first = ingest.items.first()
             val total = ingest.items.size
+            val firstIsTrackOnly = first.pickupCode.isEmpty() && first.trackingNo.isNotEmpty()
+            val firstLabel = if (first.pickupCode.isNotEmpty()) first.pickupCode else first.trackingNo
+            val codeCount = ingest.items.count { it.pickupCode.isNotEmpty() }
+            val trackOnlyCount = total - codeCount
+
             val title = when {
                 ingest.inserted > 0 && ingest.updated > 0 -> "收录 ${ingest.inserted} 条 · 更新 ${ingest.updated} 条"
-                ingest.inserted > 0 -> if (total == 1) "已收录取件码 ${first.pickupCode}" else "已收录 $total 个取件码"
-                ingest.updated > 0 -> if (total == 1) "状态已同步 · ${first.pickupCode}" else "已更新 ${ingest.updated} 条包裹状态"
-                else -> if (total == 1) "已存在 · ${first.pickupCode}" else "这 $total 个取件码均已收录"
+                ingest.inserted > 0 -> when {
+                    total == 1 && firstIsTrackOnly -> "已收录快递单号 $firstLabel"
+                    total == 1 -> "已收录取件码 $firstLabel"
+                    codeCount == 0 -> "已收录 $total 条快递单号"
+                    trackOnlyCount == 0 -> "已收录 $total 个取件码"
+                    else -> "已收录 $codeCount 个取件码 · $trackOnlyCount 条单号"
+                }
+                ingest.updated > 0 -> if (total == 1) "状态已同步 · $firstLabel" else "已更新 ${ingest.updated} 条包裹状态"
+                else -> when {
+                    total == 1 && firstIsTrackOnly -> "已存在 · 单号 $firstLabel"
+                    total == 1 -> "已存在 · $firstLabel"
+                    else -> "这 $total 条包裹信息均已收录"
+                }
             }
             val sub = buildString {
                 if (total == 1) {
                     append("当前状态：").append(first.status)
+                    if (first.pickupCode.isNotEmpty() && first.trackingNo.isNotEmpty()) {
+                        append(" · 单号 ").append(first.trackingNo.takeLast(8))
+                    }
                     if (ingest.inserted == 0 && ingest.updated == 0) append("（无需重复收录）")
                 } else {
-                    val readyN = ingest.items.count { !it.status.contains("已取") && !it.status.contains("已签收") }
-                    val pickedN = total - readyN
+                    val pickedN = ingest.items.count { it.status.contains("已取") || it.status.contains("已签收") }
+                    val readyN = ingest.items.count {
+                        !it.status.contains("已取") && !it.status.contains("已签收") && it.pickupCode.isNotEmpty()
+                    }
+                    val transitN = (total - pickedN - readyN).coerceAtLeast(0)
                     if (readyN > 0) append("待取件 $readyN")
+                    if (transitN > 0) {
+                        if (isNotEmpty()) append(" · ")
+                        append("运输中 $transitN")
+                    }
                     if (pickedN > 0) {
                         if (isNotEmpty()) append(" · ")
                         append("已取件 $pickedN")
                     }
                     if (ingest.inserted == 0 && ingest.updated == 0) {
                         append(" · 均已存在")
-                    } else {
-                        append("（").append(first.pickupCode).append(" 等）")
+                    } else if (firstLabel.isNotEmpty()) {
+                        append("（").append(firstLabel).append(" 等）")
                     }
                 }
                 if (outboundLabel.isNotEmpty()) {
@@ -420,7 +452,7 @@ class FloatingCaptureService : Service() {
         if (outboundLabel.isNotEmpty()) {
             return Quad("已更新$outboundLabel", "首页出库码已同步，点击查看", COLOR_ACCENT, "")
         }
-        return Quad("未发现取件码", "请确保取件码完整显示在当前屏幕中", COLOR_MUTED, null)
+        return Quad("未发现取件码或快递单号", "请确保取件码或单号完整显示在当前屏幕中", COLOR_MUTED, null)
     }
 
     private data class Quad(val title: String, val subtitle: String, val accent: Int, val openKey: String?)

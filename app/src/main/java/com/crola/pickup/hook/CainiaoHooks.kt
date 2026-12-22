@@ -97,7 +97,8 @@ object CainiaoHooks {
                         } catch (t: Throwable) {
                             "error=${t.javaClass.simpleName}:${t.message}"
                         }
-                        module.log(Log.INFO, TAG, "cn broker result id=$id $result")
+                        val safeSummary = result.substringBefore(" data=")
+                        module.log(Log.INFO, TAG, "cn broker result id=$id $safeSummary")
                         StoreClient.pushConfigValue(BROKER_RESULT_KEY, "$id|$result")
                     }.start()
                 }
@@ -339,12 +340,17 @@ object CainiaoHooks {
                     null
                 }
                 if (!s.isNullOrEmpty() && s.length < 1_500_000) {
-                    val n = seen.incrementAndGet()
-                    val parcelish = api != null && listOf("pickup", "package", "express", "parcel", "delivery", "waybill", "logistic").any { api.contains(it) }
-                    if (parcelish || n <= 3) {
-                        module.log(Log.INFO, TAG, "mtop api=${api ?: "?"} len=${s.length} head=${s.take(160).replace('\n', ' ')}")
+                    val isIdentityApi = api != null && (api.contains("identitycode", true) || api.contains("identity.code", true))
+                    if (isIdentityApi) {
+                        captureIdentityResponse(module, r as? JSONObject)
+                    } else {
+                        val n = seen.incrementAndGet()
+                        val parcelish = api != null && listOf("pickup", "package", "express", "parcel", "delivery", "waybill", "logistic").any { api.contains(it) }
+                        if (parcelish || n <= 3) {
+                            module.log(Log.INFO, TAG, "mtop api=${api ?: "?"} len=${s.length} head=${s.take(160).replace('\n', ' ')}")
+                        }
+                        handle(module, "mtop.dataJson", s)
                     }
-                    handle(module, "mtop.dataJson", s)
                 }
                 r
             }
@@ -353,6 +359,32 @@ object CainiaoHooks {
             module.log(Log.WARN, TAG, "MtopResponse hook skipped: $t")
         }
         return out
+    }
+
+    /** Passively captures Cainiao identityCode / offline TOTP seed without logging secrets. */
+    private fun captureIdentityResponse(module: XposedModule, root: JSONObject?) {
+        val model = root?.optJSONObject("model") ?: root ?: return
+        val code = model.optString("identityCode", "").trim()
+        val secret = model.optString("finalKeyStr", "").trim()
+        val userIndex = model.optString("userIndex", "").trim().toLongOrNull() ?: model.optLong("userIndex", 0L)
+        if (code.isEmpty() && (secret.isEmpty() || userIndex <= 0L)) return
+        val payload = JSONObject().apply {
+            if (code.isNotEmpty()) put("identityCode", code)
+            if (model.has("expireTime")) put("expireTime", model.optString("expireTime"))
+            if (secret.isNotEmpty() && userIndex > 0L) {
+                put("finalKeyStr", secret)
+                put("userIndex", userIndex)
+                put("periodSec", model.optLong("identityOfflineCodeTotpPeriod", 600L))
+                put("digits", model.optInt("totpTokenDigits", 6))
+                put("codeType", model.optString("codeType", "B"))
+            }
+        }.toString()
+        StoreClient.ingest(IngestPayload(app = APP, uid = "", cainiaoIdentityJson = payload))
+        module.log(
+            Log.INFO,
+            TAG,
+            "mtop identity captured hasCode=${code.isNotEmpty()} hasTotpSeed=${secret.isNotEmpty() && userIndex > 0L}",
+        )
     }
 
     private fun hookFastjson(module: XposedModule, cl: ClassLoader): List<String> {

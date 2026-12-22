@@ -4,7 +4,7 @@
 
 **一站式快递取件码聚合、双通道出库条码、离线截屏识码与系统级灵动岛助手**
 
-[![Release](https://img.shields.io/github/v/release/ldxm666/ParcelDock?style=flat-square&color=2ea44f&label=version)](https://github.com/ldxm666/ParcelDock/releases/tag/v1.0.0)
+[![Release](https://img.shields.io/github/v/release/ldxm666/ParcelDock?style=flat-square&color=2ea44f&label=version)](https://github.com/ldxm666/ParcelDock/releases/latest)
 [![Android](https://img.shields.io/badge/Android-9.0%2B-3DDC84?style=flat-square&logo=android&logoColor=white)](https://github.com/ldxm666/ParcelDock/releases)
 [![libxposed](https://img.shields.io/badge/libxposed-API%20102-0969da?style=flat-square)](https://github.com/libxposed/api)
 [![LSPosed Repo](https://img.shields.io/badge/LSPosed-Modules%20Repo-8A2BE2?style=flat-square)](https://modules.lsposed.org/module/io.github.ldxm666.parceldock)
@@ -25,7 +25,7 @@
 ### 1. 常驻双通道出库条形码（菜鸟 ⇄ 拼多多独立分离）
 - **首页顶部常驻**：无需点开单个包裹即可一键出示条形码，随时扫码出库。
 - **双通道严格区分**：**菜鸟出库**与**拼多多出库**互不混用，切换账号时自动联动对应渠道。
-- **自动获取与续期**：已登录账号自动获取最新出库身份码，临近过期自动静默刷新；也支持手动刷新与自定义校准。
+- **内置登录态直取，无需后台挂 App**：菜鸟与拼多多双通道均支持直接通过已保存登录态自动获取并续期最新出库身份码，无需保持菜鸟/拼多多在后台运行；同时支持手动刷新与自定义校准。
 - **全屏 100% 提亮亮码**：点击条形码弹出高对比度纯白底全屏亮码页，自动将屏幕亮度提升至 100%，关闭后自动还原原亮度。
 
 ### 2. 多账号聚合与智能去重清理
@@ -41,8 +41,8 @@
 - 支持查看已绑定号码列表、添加/修改备注、设为常用、解绑号码、验证码绑定新手机号，以及一键同步绑定号码名下的驿站包裹。
 
 ### 4. 悬浮窗本机离线截屏识码
-- 在任意短信、微信、快递柜或小程序页面点击屏幕边缘悬浮球，**自动隐藏悬浮球并截取当前画面**，本机离线识别其中的取件码、驿站名称与状态并自动收纳进列表。
-- **智能过滤干扰**：精准屏蔽登录/银行验证码短信，只收纳真正的快递取件信息；与拼多多/菜鸟同步到同一包裹时自动去重并追踪取件状态。
+- 在任意短信、微信、快递柜或小程序页面点击屏幕边缘悬浮球，**自动隐藏悬浮球并截取当前画面**，本机离线识别其中的**取件码、快递单号**、驿站名称与状态并自动收纳进列表。
+- **精准防误判过滤**：严格过滤日期时间、客服/座机号、满减价格、门牌地址、订单编号及登录/银行验证码短信，避免无关短横线数字被误识别为取件码；与拼多多/菜鸟同步到同一包裹时自动去重并追踪取件状态。
 - **纯本机离线 OCR**：识别完全在手机本地完成，**绝不上传任何屏幕截图**。
 
 ### 5. 系统级灵动岛 / 超级岛（全量多码 + 岛内快捷出库）

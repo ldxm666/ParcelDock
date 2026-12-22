@@ -105,6 +105,8 @@ data class IngestPayload(
     val appMeta: String = "",
     /** JSON object of app MTOP request headers captured from the app process (x-sid/x-uid/...). */
     val appHeaders: String = "",
+    /** Passive Cainiao identity-code / offline-TOTP seed metadata captured from MTOP responses. */
+    val cainiaoIdentityJson: String = "",
 ) {
     fun toJson(): String {
         val root = JSONObject()
@@ -128,6 +130,7 @@ data class IngestPayload(
         if (appCookie.isNotEmpty()) root.put("appCookie", appCookie)
         if (appMeta.isNotEmpty()) root.put("appMeta", appMeta)
         if (appHeaders.isNotEmpty()) root.put("appHeaders", appHeaders)
+        if (cainiaoIdentityJson.isNotEmpty()) root.put("cainiaoIdentityJson", cainiaoIdentityJson)
         val arr = JSONArray()
         parcels.forEach { arr.put(it.toJson()) }
         root.put("parcels", arr)
