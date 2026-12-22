@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">取件码助手</string>
+    <string name="app_desc">ParcelDock（取件码助手）：拼多多 / 菜鸟取件码聚合、双通道出库条码、悬浮窗离线识码、绑定手机号取件与系统级灵动岛。</string>
+</resources>

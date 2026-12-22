@@ -1,0 +1,131 @@
+<div align="center">
+
+# ParcelDock（取件码助手）
+
+**一站式快递取件码聚合、双通道出库条码、离线截屏识码与系统级灵动岛助手**
+
+[![Release](https://img.shields.io/github/v/release/ldxm666/ParcelDock?style=flat-square&color=2ea44f&label=version)](https://github.com/ldxm666/ParcelDock/releases/tag/v1.0.0)
+[![Android](https://img.shields.io/badge/Android-9.0%2B-3DDC84?style=flat-square&logo=android&logoColor=white)](https://github.com/ldxm666/ParcelDock/releases)
+[![libxposed](https://img.shields.io/badge/libxposed-API%20102-0969da?style=flat-square)](https://github.com/libxposed/api)
+[![LSPosed Repo](https://img.shields.io/badge/LSPosed-Modules%20Repo-8A2BE2?style=flat-square)](https://modules.lsposed.org/module/io.github.ldxm666.parceldock)
+[![License](https://img.shields.io/badge/license-GPL--3.0--or--later-blue?style=flat-square)](LICENSE)
+
+</div>
+
+---
+
+## 简介
+
+**ParcelDock（取件码助手）** 是一款专为 Android 打造的极简快递取件工具，可将 **拼多多** 与 **菜鸟** 的取件码、驿站信息、物流状态与出库条形码统一收敛到清爽的一屏之中。所有数据**仅保存在本机**，支持多账号切换、亲友绑定手机号查取、悬浮窗离线识码以及系统级灵动岛/超级岛快捷出库，让你在驿站门口不用反复切换多个 App。
+
+---
+
+## 核心功能
+
+### 1. 常驻双通道出库条形码（菜鸟 ⇄ 拼多多独立分离）
+- **首页顶部常驻**：无需点开单个包裹即可一键出示条形码，随时扫码出库。
+- **双通道严格区分**：**菜鸟出库**与**拼多多出库**互不混用，切换账号时自动联动对应渠道。
+- **自动获取与续期**：已登录账号自动获取最新出库身份码，临近过期自动静默刷新；也支持手动刷新与自定义校准。
+- **全屏 100% 提亮亮码**：点击条形码弹出高对比度纯白底全屏亮码页，自动将屏幕亮度提升至 100%，关闭后自动还原原亮度。
+
+### 2. 多账号聚合与智能去重清理
+- **三态清晰分组**：按 **未取件（红）→ 运输中（蓝）→ 已取件（绿）** 自动归类，支持跨平台同运单智能去重与一键搜索（取件码 / 驿站 / 运单号 / 手机尾号）。
+- **状态稳定不回跳**：包裹状态正向流转，避免已取件与待取件反复横跳；详情页支持一键「标记已取件 / 恢复待取件」。
+- **时效自动清理与防回流**：
+  - 自动过滤超过 **30 天** 的历史包裹，不堆砌旧记录；
+  - 已取件记录默认保留 **3 天后自动清理**，首页、详情页与「我的」页均提供**一键手动清理**；
+  - 已清理的已签收包裹不会再被自动重新录入（未签收的待取件/在途包裹不受影响）。
+
+### 3. 绑定手机号取件（帮亲友查取包裹）
+- 在 **「我的 → 绑定手机号取件」** 中统一管理拼多多与菜鸟账号下的绑定手机号。
+- 支持查看已绑定号码列表、添加/修改备注、设为常用、解绑号码、验证码绑定新手机号，以及一键同步绑定号码名下的驿站包裹。
+
+### 4. 悬浮窗本机离线截屏识码
+- 在任意短信、微信、快递柜或小程序页面点击屏幕边缘悬浮球，**自动隐藏悬浮球并截取当前画面**，本机离线识别其中的取件码、驿站名称与状态并自动收纳进列表。
+- **智能过滤干扰**：精准屏蔽登录/银行验证码短信，只收纳真正的快递取件信息；与拼多多/菜鸟同步到同一包裹时自动去重并追踪取件状态。
+- **纯本机离线 OCR**：识别完全在手机本地完成，**绝不上传任何屏幕截图**。
+
+### 5. 系统级灵动岛 / 超级岛（全量多码 + 岛内快捷出库）
+- **折叠态胶囊**：单件待取直接展示完整取件码，多件待取简洁展示 **`N件待取`**。
+- **展开态全量陈列**：点开灵动岛即可逐行查看**全部待取件取件码**（按平台色点区分菜鸟/拼多多/截屏识码，附带驿站与快递公司名称）。
+- **岛内一键亮出库码**：展开卡片底部直接提供 **`菜鸟出库码`**、**`拼多多出库码`** 与 **`复制码 / 全部`** 按钮；点击出库码无需进入完整 App，直接在当前界面或桌面弹出 **100% 提亮半透明快捷出库码弹窗**，支持双通道切换、待取清单点码复制及 **`✓ 已取`** 打卡（全部取完后灵动岛自动收起）。
+- **广泛兼容**：优先适配 Android 16 原生实时更新（小米 HyperOS 3.0 可免白名单原生上超级岛），同时兼容 ColorOS 流体云与 HyperOS 焦点协议，其余 Android 9–15 设备自动平滑降级为多码标准通知。
+
+---
+
+## 功能界面预览
+
+> 以下均为**演示样例数据**界面预览，不含任何真实账号或个人隐私信息。
+
+<table>
+  <tr>
+    <td align="center" width="33%">
+      <img src="https://raw.githubusercontent.com/ldxm666/ParcelDock/main/docs/showcase/home.png" alt="首页总览" width="240" /><br />
+      <b>首页总览与双通道出库码</b><br />
+      <sub>顶部常驻出库条码 · 账号筛选 · 三态分组</sub>
+    </td>
+    <td align="center" width="33%">
+      <img src="https://raw.githubusercontent.com/ldxm666/ParcelDock/main/docs/showcase/island_expanded.png" alt="灵动岛展开多码" width="240" /><br />
+      <b>灵动岛展开陈列全部取件码</b><br />
+      <sub>平台色点区分 · 底部直达双通道出库码</sub>
+    </td>
+    <td align="center" width="33%">
+      <img src="https://raw.githubusercontent.com/ldxm666/ParcelDock/main/docs/showcase/island_outbound.png" alt="岛内快捷出库码" width="240" /><br />
+      <b>岛内一键弹出 100% 提亮出库码</b><br />
+      <sub>无需进主界面 · 附带待取清单与已取打卡</sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="33%">
+      <img src="https://raw.githubusercontent.com/ldxm666/ParcelDock/main/docs/showcase/detail.png" alt="包裹详情" width="240" /><br />
+      <b>包裹详情与状态操作</b><br />
+      <sub>大号取件码 · 一键复制 · 标记已取件</sub>
+    </td>
+    <td align="center" width="33%">
+      <img src="https://raw.githubusercontent.com/ldxm666/ParcelDock/main/docs/showcase/mine.png" alt="我的页面" width="240" /><br />
+      <b>我的页面与统一设置</b><br />
+      <sub>悬浮识码 · 灵动岛 · 账号与绑定手机号管理</sub>
+    </td>
+    <td align="center" width="33%">
+      <img src="https://raw.githubusercontent.com/ldxm666/ParcelDock/main/docs/showcase/island_pill.png" alt="灵动岛胶囊态" width="240" /><br />
+      <b>灵动岛桌面胶囊态</b><br />
+      <sub>随时掌握待取件数量 · 轻点即展开</sub>
+    </td>
+  </tr>
+</table>
+
+---
+
+## 安装与使用
+
+### 系统要求
+- **Android 9.0 及以上**（`arm64-v8a`）
+- 如需自动采集拼多多 / 菜鸟包裹，需配合支持 **libxposed API 102** 的框架（如 LSPosed）使用；也可单独开启悬浮窗离线识码或模块内账号登录使用。
+
+### 快速上手
+1. 前往 [Releases](https://github.com/ldxm666/ParcelDock/releases) 或 [LSPosed 模块仓库](https://modules.lsposed.org/module/io.github.ldxm666.parceldock) 下载安装 `ParcelDock` 最新版 APK。
+2. 在 LSPosed 管理器中启用 **取件码助手（`io.github.ldxm666.parceldock`）**，勾选作用域：
+   - 拼多多（`com.xunmeng.pinduoduo`）
+   - 菜鸟（`com.cainiao.wireless`）
+3. 打开 **取件码助手**，在 **「我的」** 页面按需开启：
+   - **待取件上岛提醒**（需授予通知权限；Android 16 建议在系统「实时更新」中允许显示）
+   - **悬浮窗截屏识码**（首次使用需授予悬浮窗与屏幕截取权限）
+   - **绑定手机号取件**（已登录拼多多 / 菜鸟后即可直接管理亲友手机号）
+4. 打开一次拼多多或菜鸟（或在「我的」页登录账号），取件码与双通道出库条码即会自动同步。
+
+---
+
+## 隐私与开源声明
+
+- **本地优先，零上报**：所有账号凭证、取件码、驿站信息与离线 OCR 识别结果均仅存储在你的设备本地数据库中，不会上传至任何第三方服务器。
+- 本项目基于 [GPL-3.0-or-later](LICENSE) 协议开源。第三方快递平台名称与商标均归各自权利人所有，请遵守对应平台的服务条款合理使用。
+
+---
+
+## Star 趋势
+
+<div align="center">
+
+[![Star History Chart](https://api.star-history.com/svg?repos=ldxm666/ParcelDock&type=Date)](https://star-history.com/#ldxm666/ParcelDock&Date)
+
+</div>

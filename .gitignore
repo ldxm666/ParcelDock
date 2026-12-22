@@ -1,0 +1,36 @@
+# Gradle & Android build artifacts
+.gradle/
+.kotlin/
+build/
+app/build/
+local.properties
+*.iml
+.idea/
+.cxx/
+captures/
+*.log
+*.hprof
+*.apk
+*.aab
+*.keystore
+*.jks
+.DS_Store
+Thumbs.db
+
+# Proprietary reference binaries & reverse-engineering notes (keep local only)
+apks/
+recon/
+
+# Internal handover / personal verification artifacts (keep local only)
+docs/HANDOVER.md
+docs/README.md
+docs/pdd-*.md
+docs/standalone-*.md
+docs/verify-*.md
+docs/ui/
+
+# Unneeded unpacked libxposed reference files (only libs/libxposed-api-102.jar is needed)
+libs/aar/
+libs/api102-src/
+libs/api-102.0.0*
+libs/api-guide.md

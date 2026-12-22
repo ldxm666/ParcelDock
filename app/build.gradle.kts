@@ -1,0 +1,85 @@
+plugins {
+    id("com.android.application")
+    id("org.jetbrains.kotlin.android")
+    id("org.jetbrains.kotlin.plugin.compose")
+}
+
+android {
+    namespace = "com.crola.pickup"
+    compileSdk = 36
+
+    defaultConfig {
+        applicationId = "io.github.ldxm666.parceldock"
+        minSdk = 28
+        targetSdk = 35
+        versionCode = 10000
+        versionName = "1.0.0"
+        // Match existing arm64-v8a jniLibs and drop ~29 MB of unused x86/x86_64/32-bit ML Kit libs.
+        ndk {
+            abiFilters += listOf("arm64-v8a")
+        }
+    }
+
+    buildTypes {
+        debug {
+            isMinifyEnabled = false
+        }
+        release {
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro",
+            )
+            signingConfig = signingConfigs.getByName("debug")
+        }
+    }
+
+    buildFeatures {
+        compose = true
+    }
+
+    composeCompiler {
+        stabilityConfigurationFile = layout.projectDirectory.file("compose_compiler_config.conf")
+    }
+
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }
+
+    kotlinOptions {
+        jvmTarget = "17"
+    }
+
+    packaging {
+        resources {
+            excludes += setOf("META-INF/*.kotlin_module")
+        }
+    }
+}
+
+dependencies {
+    // Hook-process side: compile-only, never bundled into the UI classpath.
+    compileOnly(files("../libs/libxposed-api-102.jar"))
+
+    // UI only. Nothing here is referenced by PickupModule / core / hook.
+    implementation(platform("androidx.compose:compose-bom:2024.12.01"))
+    implementation("androidx.compose.ui:ui")
+    implementation("androidx.compose.ui:ui-graphics")
+    implementation("androidx.compose.foundation:foundation")
+    implementation("androidx.compose.animation:animation")
+    implementation("androidx.compose.material3:material3")
+    implementation("androidx.compose.material:material-icons-core")
+    implementation("androidx.activity:activity-compose:1.9.3")
+    implementation("androidx.lifecycle:lifecycle-runtime-compose:2.8.7")
+
+    // Frosted-glass bottom bar. Apache-2.0, built against Compose 1.7.x / Kotlin 2.0.21.
+    implementation("dev.chrisbanes.haze:haze:1.1.0")
+
+    // Transport experiment: PDD's own stack is OkHttp (HTTP/2); HttpURLConnection gets 54011.
+    implementation("com.squareup.okhttp3:okhttp:4.12.0")
+
+    // Offline on-device Chinese + Latin OCR for floating-bubble screen capture (UI/service process only).
+    implementation("com.google.mlkit:text-recognition-chinese:16.0.1")
+}

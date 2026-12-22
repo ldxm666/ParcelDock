@@ -1,0 +1,1356 @@
+package com.crola.pickup.store
+
+import android.content.ContentValues
+import android.content.Context
+import android.database.sqlite.SQLiteDatabase
+import android.database.sqlite.SQLiteOpenHelper
+import com.crola.pickup.model.AccountInfo
+import com.crola.pickup.model.ModuleConfig
+import com.crola.pickup.model.Parcel
+
+data class CredentialRow(
+    val app: String,
+    val uid: String,
+    val token: String,
+    val kind: String,
+    val updatedAt: Long,
+    val label: String,
+)
+
+data class AccountRow(
+    val app: String,
+    val uid: String,
+    val label: String,
+    val phone: String,
+    val lastSeen: Long,
+    val parcelCount: Int,
+)
+
+data class ScreenIngestItem(
+    val key: String,
+    val pickupCode: String,
+    val status: String,
+    val matchedExisting: Boolean,
+)
+
+data class ScreenIngestResult(
+    val inserted: Int,
+    val updated: Int,
+    val unchanged: Int = 0,
+    val items: List<ScreenIngestItem>,
+)
+
+/**
+ * Module-app side storage. Lives in the module app process; hooked apps write to it
+ * through [StoreProvider]. Single SQLite DB is also read directly by the UI.
+ */
+class PickupDb(private val ctx: Context) : SQLiteOpenHelper(ctx, NAME, null, VERSION) {
+
+    override fun onCreate(db: SQLiteDatabase) {
+        db.execSQL(
+            """CREATE TABLE IF NOT EXISTS accounts(
+                app TEXT NOT NULL, uid TEXT NOT NULL, label TEXT NOT NULL DEFAULT '',
+                phone TEXT NOT NULL DEFAULT '', last_seen INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY(app, uid))"""
+        )
+        db.execSQL(
+            """CREATE TABLE IF NOT EXISTS parcels(
+                pkey TEXT NOT NULL PRIMARY KEY, app TEXT NOT NULL, account_uid TEXT NOT NULL DEFAULT '',
+                account_label TEXT NOT NULL DEFAULT '', pickup_code TEXT NOT NULL DEFAULT '',
+                barcode TEXT NOT NULL DEFAULT '',
+                code_type TEXT NOT NULL DEFAULT '', station TEXT NOT NULL DEFAULT '',
+                address TEXT NOT NULL DEFAULT '', carrier TEXT NOT NULL DEFAULT '',
+                tracking_no TEXT NOT NULL DEFAULT '', phone_tail TEXT NOT NULL DEFAULT '',
+                shelf TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT '',
+                updated_at INTEGER NOT NULL DEFAULT 0, raw TEXT NOT NULL DEFAULT '')"""
+        )
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_parcels_account ON parcels(app, account_uid, updated_at)")
+        db.execSQL(
+            """CREATE TABLE IF NOT EXISTS credentials(
+                app TEXT NOT NULL, uid TEXT NOT NULL, token TEXT NOT NULL DEFAULT '',
+                kind TEXT NOT NULL DEFAULT '', updated_at INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY(app, uid))"""
+        )
+        db.execSQL("CREATE TABLE IF NOT EXISTS config(k TEXT NOT NULL PRIMARY KEY, v TEXT NOT NULL DEFAULT '')")
+        db.execSQL(
+            """CREATE TABLE IF NOT EXISTS dismissed_parcels(
+                token TEXT NOT NULL PRIMARY KEY,
+                dismissed_at INTEGER NOT NULL DEFAULT 0)"""
+        )
+        db.execSQL("INSERT OR IGNORE INTO config(k, v) VALUES('guard_phone', '')")
+        db.execSQL("INSERT OR IGNORE INTO config(k, v) VALUES('auto_fetch', '1')")
+    }
+
+    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
+        if (oldVersion < 2) {
+            db.execSQL("ALTER TABLE parcels ADD COLUMN barcode TEXT NOT NULL DEFAULT ''")
+        }
+        if (oldVersion < 3) {
+            db.execSQL(
+                """CREATE TABLE IF NOT EXISTS credentials(
+                    app TEXT NOT NULL, uid TEXT NOT NULL, token TEXT NOT NULL DEFAULT '',
+                    kind TEXT NOT NULL DEFAULT '', updated_at INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY(app, uid))"""
+            )
+        }
+        if (oldVersion < 4) {
+            backfillStatus(db)
+        }
+        if (oldVersion < 5) {
+            // Earlier scanner stored PDD's numeric shipping_status ("20") as status; that is a
+            // shipping code, not "已取件". Clear numeric statuses and re-derive from raw.
+            try {
+                db.execSQL("UPDATE parcels SET status = '' WHERE status GLOB '[0-9]*'")
+            } catch (_: Throwable) {
+            }
+            backfillStatus(db)
+        }
+        if (oldVersion < 6) {
+            dedupeParcels(db)
+        }
+        if (oldVersion < 7) {
+            clearHotlineTails(db)
+        }
+        if (oldVersion < 8) {
+            cleanupPollutionV8(db)
+        }
+        if (oldVersion < 9) {
+            cleanupDuplicatesV9(db)
+        }
+        if (oldVersion < 10) {
+            upgradeDismissedAndPruneV10(db)
+        }
+    }
+
+    /**
+     * DB v10 upgrade:
+     * - Creates `dismissed_parcels` tombstone table so manually cleaned or 3-day-expired picked-up
+     *   parcels are never auto-imported again (unless a parcel is unpicked/unsigned).
+     * - Runs initial retention prune (3-day picked-up cutoff + 30-day general cutoff).
+     */
+    private fun upgradeDismissedAndPruneV10(db: SQLiteDatabase) {
+        try {
+            db.execSQL(
+                """CREATE TABLE IF NOT EXISTS dismissed_parcels(
+                    token TEXT NOT NULL PRIMARY KEY,
+                    dismissed_at INTEGER NOT NULL DEFAULT 0)"""
+            )
+            pruneExpiredInternal(db, System.currentTimeMillis())
+        } catch (_: Throwable) {
+        }
+    }
+
+    /**
+     * DB v9 cleanup:
+     * 1. Move station names misclassified into `carrier` (e.g. PDD CabinetInfo.companyName) into `station`.
+     * 2. Deduplicate rows sharing the same (app, account_uid, normalized pickup_code) when at least one row
+     *    has an empty tracking_no (eliminates PDD CabinetInfo tracking-less duplicates like 206-3-7009).
+     * 3. Clear any station `contactPhone` accidentally recorded as a PDD account's own phone.
+     */
+    private fun cleanupDuplicatesV9(db: SQLiteDatabase) {
+        try {
+            // 1. Move station-like carrier text into station.
+            val fixCarrier = ArrayList<Triple<String, String, String>>()
+            db.rawQuery("SELECT pkey, station, carrier FROM parcels WHERE carrier <> ''", null).use { c ->
+                while (c.moveToNext()) {
+                    val key = c.getString(0)
+                    val stn = c.getString(1)
+                    val car = c.getString(2)
+                    if (isStationLikeName(car)) {
+                        fixCarrier.add(Triple(key, stn.ifEmpty { car }, ""))
+                    }
+                }
+            }
+            for ((key, newStn, newCar) in fixCarrier) {
+                db.execSQL(
+                    "UPDATE parcels SET station = ?, carrier = ? WHERE pkey = ?",
+                    arrayOf(newStn, newCar, key),
+                )
+            }
+
+            // 2. Deduplicate by tracking_no AND by normalized pickup_code (when tracking-less dup exists).
+            dedupeParcels(db)
+            dedupeByPickupCode(db)
+
+            // 3. Clear station contactPhone mistakenly stored as a PDD account phone.
+            val pddAccounts = ArrayList<Pair<String, String>>()
+            db.rawQuery("SELECT uid, phone FROM accounts WHERE app = 'pdd' AND phone <> ''", null).use { c ->
+                while (c.moveToNext()) pddAccounts.add(c.getString(0) to c.getString(1))
+            }
+            for ((uid, phone) in pddAccounts) {
+                val isStationContact = db.rawQuery(
+                    "SELECT 1 FROM parcels WHERE app = 'pdd' AND raw LIKE ? LIMIT 1",
+                    arrayOf("%\"contactPhone\":\"$phone\"%"),
+                ).use { it.moveToFirst() }
+                if (isStationContact) {
+                    db.execSQL("UPDATE accounts SET phone = '' WHERE app = 'pdd' AND uid = ?", arrayOf(uid))
+                }
+            }
+        } catch (_: Throwable) {
+        }
+    }
+
+    /** Collapse rows in the same (app, account_uid) that share a normalized pickup_code when one lacks tracking_no. */
+    private fun dedupeByPickupCode(db: SQLiteDatabase) {
+        try {
+            val all = loadAllForMatch(db)
+            val byGroup = LinkedHashMap<String, MutableList<Parcel>>()
+            for (p in all) {
+                val norm = normalizeCode(p.pickupCode)
+                if (norm.isEmpty()) continue
+                val gKey = "${p.app}|${p.accountUid}|$norm"
+                byGroup.getOrPut(gKey) { ArrayList() }.add(p)
+            }
+            for ((_, group) in byGroup) {
+                if (group.size < 2) continue
+                // Sort canonical winner first: has trackingNo > pdd: key > picked status > latest ts.
+                group.sortWith(
+                    compareByDescending<Parcel> { it.trackingNo.isNotEmpty() }
+                        .thenByDescending { it.key.startsWith("pdd:") }
+                        .thenByDescending { statusRank(it.status, it.raw) }
+                        .thenByDescending { it.updatedAt }
+                )
+                val keep = group[0]
+                var curCode = keep.pickupCode
+                var curBarcode = keep.barcode
+                var curCodeType = keep.codeType
+                var curStation = keep.stationName
+                var curAddr = keep.stationAddress
+                var curCarrier = if (isStationLikeName(keep.carrier)) "" else keep.carrier
+                var curPhone = keep.phoneTail
+                var curShelf = keep.shelf
+                var curStatus = keep.status
+                var curRaw = keep.raw
+                var curTs = keep.updatedAt
+                var curLabel = keep.accountLabel
+                val toDelete = ArrayList<String>()
+
+                for (i in 1 until group.size) {
+                    val other = group[i]
+                    // Only merge if at least one lacks trackingNo OR both have the same trackingNo.
+                    val sameTrack = keep.trackingNo.isEmpty() || other.trackingNo.isEmpty() ||
+                        keep.trackingNo.equals(other.trackingNo, ignoreCase = true)
+                    if (!sameTrack) continue
+                    if (curCode.isEmpty()) curCode = other.pickupCode
+                    if (curBarcode.isEmpty()) curBarcode = other.barcode
+                    if (curCodeType.isEmpty()) curCodeType = other.codeType
+                    if (curStation.isEmpty()) curStation = other.stationName.ifEmpty {
+                        if (isStationLikeName(other.carrier)) other.carrier else ""
+                    }
+                    if (curAddr.isEmpty()) curAddr = other.stationAddress
+                    if (curCarrier.isEmpty() && !isStationLikeName(other.carrier)) curCarrier = other.carrier
+                    if (curPhone.isEmpty()) curPhone = other.phoneTail
+                    if (curShelf.isEmpty()) curShelf = other.shelf
+                    curStatus = mergeAuthoritativeStatus(curStatus, other.status, curRaw, other.raw)
+                    curRaw = pickRicherRaw(curRaw, other.raw)
+                    curTs = maxOf(curTs, other.updatedAt)
+                    if (curLabel.isEmpty()) curLabel = other.accountLabel
+                    toDelete.add(other.key)
+                }
+                if (toDelete.isNotEmpty()) {
+                    val cv = ContentValues().apply {
+                        put("pickup_code", curCode)
+                        put("barcode", curBarcode)
+                        put("code_type", curCodeType)
+                        put("station", curStation)
+                        put("address", curAddr)
+                        put("carrier", curCarrier)
+                        put("phone_tail", curPhone)
+                        put("shelf", curShelf)
+                        put("status", curStatus)
+                        put("raw", curRaw)
+                        put("account_label", curLabel)
+                        put("updated_at", curTs)
+                    }
+                    db.update("parcels", cv, "pkey = ?", arrayOf(keep.key))
+                    for (dk in toDelete) {
+                        db.delete("parcels", "pkey = ?", arrayOf(dk))
+                    }
+                }
+            }
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun isStationLikeName(name: String): Boolean {
+        val t = name.trim()
+        if (t.isEmpty()) return false
+        return listOf("驿站", "快递柜", "丰巢", "多多", "兔喜", "妈妈驿站", "快递超市", "快递点", "自提", "代收", "收发室", "门卫")
+            .any { t.contains(it) }
+    }
+
+    /**
+     * DB v8 cleanup: removes phantom "phone:*" accounts, bare historical PDD order-list rows
+     * (numeric status="4" without pickup/station/traces), Cainiao search-box echoes ("inputText"),
+     * fixes remaining completed order status="4" -> "已签收", strips residential addresses from
+     * station-less rows, and deduplicates by (app, account_uid, tracking_no).
+     */
+    private fun cleanupPollutionV8(db: SQLiteDatabase) {
+        try {
+            // 1. Drop phantom phone:* / unknown accounts and reassign any real parcels they hold.
+            val realPddUid = db.rawQuery(
+                "SELECT uid FROM accounts WHERE app = 'pdd' AND uid NOT LIKE 'phone:%' AND uid <> 'unknown' ORDER BY last_seen DESC LIMIT 1",
+                null,
+            ).use { if (it.moveToFirst()) it.getString(0) else "" }
+            if (realPddUid.isNotEmpty()) {
+                db.execSQL(
+                    "UPDATE parcels SET account_uid = ? WHERE app = 'pdd' AND (account_uid LIKE 'phone:%' OR account_uid = 'unknown')",
+                    arrayOf(realPddUid),
+                )
+            } else {
+                db.execSQL("DELETE FROM parcels WHERE account_uid LIKE 'phone:%' OR account_uid = 'unknown'")
+            }
+            db.execSQL("DELETE FROM accounts WHERE uid LIKE 'phone:%' OR uid = 'unknown'")
+
+            // 2. Delete bare historical PDD order-list pollution rows (non-standalone sha1 keys with
+            //    order_goods/order_amount, no pickup_code, no station, no logistics traces).
+            db.execSQL(
+                "DELETE FROM parcels WHERE app = 'pdd' AND pkey NOT LIKE 'pdd:%' " +
+                    "AND pickup_code = '' AND station = '' " +
+                    "AND (raw LIKE '%\"order_goods\"%' OR raw LIKE '%\"order_amount\"%' OR raw LIKE '%\"combined_order_status\"%') " +
+                    "AND raw NOT LIKE '%\"traces\"%'",
+            )
+
+            // 3. Delete Cainiao search-input echo rows.
+            db.execSQL(
+                "DELETE FROM parcels WHERE app = 'cainiao' AND pickup_code = '' AND station = '' AND status = '' " +
+                    "AND raw LIKE '%\"inputText\"%'",
+            )
+
+            // 4. Repair any kept PDD row whose status was overwritten by numeric "4" (completed order)
+            //    or other numeric status codes.
+            db.execSQL(
+                "UPDATE parcels SET status = '已签收' WHERE app = 'pdd' AND status = '4' " +
+                    "AND (raw LIKE '%\"combined_order_status\":4,%' OR raw LIKE '%\"combined_order_status\":4}%' " +
+                    "OR raw LIKE '%\"shipping_status\":2,%' OR raw LIKE '%\"shipping_status\":2}%')",
+            )
+            db.execSQL("UPDATE parcels SET status = '' WHERE status GLOB '[0-9]*'")
+            backfillStatus(db)
+
+            // 5. Clear home delivery addresses mistakenly stored as station address when no station exists.
+            db.execSQL(
+                "UPDATE parcels SET address = '' WHERE station = '' AND address LIKE '%省%市%' " +
+                    "AND address NOT LIKE '%驿站%' AND address NOT LIKE '%快递柜%' AND address NOT LIKE '%丰巢%' " +
+                    "AND address NOT LIKE '%菜鸟%' AND address NOT LIKE '%多多%' AND address NOT LIKE '%兔喜%' " +
+                    "AND address NOT LIKE '%自提%' AND address NOT LIKE '%代收%'",
+            )
+
+            // 6. Collapse any remaining duplicate rows for the same (app, account_uid, tracking_no).
+            dedupeParcels(db)
+        } catch (_: Throwable) {
+        }
+    }
+
+    /** Earlier builds stored courier hotlines (95546/95554...) as phone tails; drop those. */
+    private fun clearHotlineTails(db: SQLiteDatabase) {
+        try {
+            val updates = ArrayList<Pair<String, String>>()
+            db.rawQuery("SELECT pkey, phone_tail, raw FROM parcels WHERE phone_tail <> ''", null).use { c ->
+                while (c.moveToNext()) {
+                    val key = c.getString(0)
+                    val tail = c.getString(1)
+                    val raw = c.getString(2) ?: ""
+                    val m = Regex("\"phone\"\\s*:\\s*\"([0-9]{4,8})\"").find(raw)
+                    if (m != null && m.groupValues[1].takeLast(4) == tail) {
+                        updates.add(key to "")
+                    }
+                }
+            }
+            for ((key, tail) in updates) {
+                db.execSQL("UPDATE parcels SET phone_tail = ? WHERE pkey = ?", arrayOf(tail, key))
+            }
+        } catch (_: Throwable) {
+        }
+    }
+
+    /** Collapse rows that share (app, account, tracking number), keeping the richest fields. */
+    private fun dedupeParcels(db: SQLiteDatabase) {
+        try {
+            val groups = ArrayList<Array<String>>()
+            db.rawQuery(
+                "SELECT app, account_uid, tracking_no FROM parcels WHERE tracking_no <> '' " +
+                    "GROUP BY app, account_uid, tracking_no HAVING COUNT(*) > 1",
+                null,
+            ).use { c ->
+                while (c.moveToNext()) groups.add(arrayOf(c.getString(0), c.getString(1), c.getString(2)))
+            }
+            for (g in groups) {
+                val rows = ArrayList<Array<String>>()
+                db.rawQuery(
+                    "SELECT pkey, pickup_code, barcode, code_type, station, address, carrier, phone_tail, " +
+                        "shelf, status, raw, updated_at FROM parcels WHERE app = ? AND account_uid = ? AND tracking_no = ? " +
+                        "ORDER BY (CASE WHEN pickup_code <> '' THEN 1 ELSE 0 END) DESC, length(raw) DESC, updated_at DESC",
+                    g,
+                ).use { c ->
+                    while (c.moveToNext()) {
+                        rows.add(arrayOf(c.getString(0), c.getString(1), c.getString(2), c.getString(3),
+                            c.getString(4), c.getString(5), c.getString(6), c.getString(7),
+                            c.getString(8), c.getString(9), c.getString(10), c.getLong(11).toString()))
+                    }
+                }
+                if (rows.size < 2) continue
+                val keep = rows[0]
+                for (i in 1 until rows.size) {
+                    val other = rows[i]
+                    val cv = ContentValues()
+                    fun pick(idx: Int, col: String) {
+                        if (keep[idx].isEmpty() && other[idx].isNotEmpty()) cv.put(col, other[idx])
+                    }
+                    pick(1, "pickup_code"); pick(2, "barcode"); pick(3, "code_type"); pick(4, "station")
+                    pick(5, "address"); pick(6, "carrier"); pick(7, "phone_tail"); pick(8, "shelf")
+                    pick(9, "status")
+                    if (keep[10].isEmpty() && other[10].isNotEmpty()) cv.put("raw", other[10])
+                    val ts = maxOf(keep[11].toLongOrNull() ?: 0L, other[11].toLongOrNull() ?: 0L)
+                    cv.put("updated_at", ts)
+                    if (cv.size() > 0) db.update("parcels", cv, "pkey = ?", arrayOf(keep[0]))
+                    db.delete("parcels", "pkey = ?", arrayOf(other[0]))
+                }
+            }
+        } catch (_: Throwable) {
+        }
+    }
+
+    override fun onConfigure(db: SQLiteDatabase) {
+        super.onConfigure(db)
+        try {
+            db.enableWriteAheadLogging()
+        } catch (_: Throwable) {
+        }
+    }
+
+    override fun onOpen(db: SQLiteDatabase) {
+        super.onOpen(db)
+        if (legacyMerged) return
+        legacyMerged = true
+        // Merge legacy standalone-login rows ("cn:<unb>") into the canonical "<unb>" row.
+        try {
+            val legacy = ArrayList<String>()
+            db.rawQuery("SELECT uid FROM accounts WHERE app = 'cainiao' AND uid LIKE 'cn:%'", null).use { c ->
+                while (c.moveToNext()) legacy.add(c.getString(0))
+            }
+            for (old in legacy) {
+                val target = old.removePrefix("cn:")
+                db.beginTransaction()
+                try {
+                    db.execSQL("UPDATE parcels SET account_uid = ? WHERE app = 'cainiao' AND account_uid = ?", arrayOf(target, old))
+                    db.execSQL("DELETE FROM accounts WHERE app = 'cainiao' AND uid = ?", arrayOf(old))
+                    db.execSQL("UPDATE credentials SET uid = ? WHERE app = 'cainiao' AND uid = ?", arrayOf(target, old))
+                    db.setTransactionSuccessful()
+                } finally {
+                    db.endTransaction()
+                }
+            }
+        } catch (_: Throwable) {
+        }
+    }
+
+    /** Older captures missed Cainiao's logisticStatus; recover a readable status from raw JSON. */
+    private fun backfillStatus(db: SQLiteDatabase) {
+        try {
+            val updates = ArrayList<Pair<String, String>>()
+            db.rawQuery("SELECT pkey, raw FROM parcels WHERE status = ''", null).use { c ->
+                while (c.moveToNext()) {
+                    val raw = c.getString(1) ?: continue
+                    val st = RawStatus.statusFromRaw(raw)
+                    if (st.isNotEmpty()) updates.add(c.getString(0) to st)
+                }
+            }
+            for ((key, st) in updates) {
+                db.execSQL("UPDATE parcels SET status = ? WHERE pkey = ?", arrayOf(st, key))
+            }
+        } catch (_: Throwable) {
+        }
+    }
+
+
+
+    fun upsertAccount(app: String, uid: String, label: String, phone: String, now: Long) {
+        // Normalize the legacy standalone-login prefix ("cn:<uid>") so both capture
+        // paths (hook ingest + standalone fetch) share one account row.
+        val normUid = if (app == "cainiao" && uid.startsWith("cn:")) uid.removePrefix("cn:") else uid
+        if (normUid != uid) {
+            mergeAccount(app, uid, normUid)
+        }
+        val db = writableDatabase
+        db.execSQL(
+            "INSERT OR IGNORE INTO accounts(app, uid, label, phone, last_seen) VALUES(?,?,?,?,?)",
+            arrayOf(app, normUid, label, phone, now),
+        )
+        db.execSQL(
+            "UPDATE accounts SET label = CASE WHEN ?<>'' THEN ? ELSE label END, " +
+                "phone = CASE WHEN ?<>'' THEN ? ELSE phone END, last_seen = ? WHERE app = ? AND uid = ?",
+            arrayOf(label, label, phone, phone, now, app, normUid),
+        )
+    }
+
+    /** Multi-account credential store: one token/cookie bundle per (app, uid). */
+    fun upsertCredential(app: String, uid: String, token: String, kind: String, now: Long) {
+        val normUid = if (app == "cainiao" && uid.startsWith("cn:")) uid.removePrefix("cn:") else uid
+        writableDatabase.execSQL(
+            "INSERT OR REPLACE INTO credentials(app, uid, token, kind, updated_at) VALUES(?,?,?,?,?)",
+            arrayOf(app, normUid, token, kind, now),
+        )
+    }
+
+    fun credentials(app: String): List<CredentialRow> {
+        val out = ArrayList<CredentialRow>()
+        readableDatabase.rawQuery(
+            "SELECT c.app, c.uid, c.token, c.kind, c.updated_at, " +
+                "COALESCE((SELECT label FROM accounts a WHERE a.app = c.app AND a.uid = c.uid), '') AS label " +
+                "FROM credentials c WHERE c.app = ? ORDER BY c.updated_at DESC",
+            arrayOf(app),
+        ).use {
+            while (it.moveToNext()) {
+                out.add(CredentialRow(it.getString(0), it.getString(1), it.getString(2), it.getString(3), it.getLong(4), it.getString(5)))
+            }
+        }
+        return out
+    }
+
+    fun deleteCredential(app: String, uid: String) {
+        writableDatabase.delete("credentials", "app = ? AND uid = ?", arrayOf(app, uid))
+    }
+
+    /** Re-point rows from [fromUid] to [toUid], then drop the old account row. */
+    fun mergeAccount(app: String, fromUid: String, toUid: String) {
+        if (fromUid == toUid) return
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            db.execSQL("UPDATE parcels SET account_uid = ? WHERE app = ? AND account_uid = ?", arrayOf(toUid, app, fromUid))
+            db.execSQL("DELETE FROM accounts WHERE app = ? AND uid = ?", arrayOf(app, fromUid))
+            try {
+                db.execSQL("UPDATE credentials SET uid = ? WHERE app = ? AND uid = ?", arrayOf(toUid, app, fromUid))
+            } catch (_: Throwable) {
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    fun upsertParcels(parcels: List<Parcel>): Int {
+        if (parcels.isEmpty()) return 0
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            for (p in parcels) {
+                val normUid = if (p.app == "cainiao" && p.accountUid.startsWith("cn:")) p.accountUid.removePrefix("cn:") else p.accountUid
+                val incStation = p.stationName.ifEmpty { if (isStationLikeName(p.carrier)) p.carrier else "" }
+                val incCarrier = if (isStationLikeName(p.carrier)) "" else p.carrier
+                val normCode = normalizeCode(p.pickupCode)
+                val now = System.currentTimeMillis()
+                val incRank = statusRank(p.status, p.raw)
+                val incIsPicked = incRank == 3
+                val incIsReady = !incIsPicked && (incRank == 2 || p.pickupCode.isNotEmpty())
+
+                // Retention gate: skip picked-up parcels older than 3 days, and non-ready parcels older than 30 days.
+                if (ParcelTime.shouldSkipIncoming(p, isPicked = incIsPicked, isReady = incIsReady, now = now)) {
+                    if (incIsPicked) recordDismissedInternal(db, p.key, p.app, p.trackingNo, p.pickupCode, now)
+                    continue
+                }
+
+                // Tombstone gate: cleaned-up / expired picked-up parcels are never re-imported,
+                // UNLESS the incoming parcel is NOT picked/signed (active unpicked or in-transit).
+                if (isDismissedInternal(db, p.key, p.app, p.trackingNo, p.pickupCode)) {
+                    if (incIsPicked) {
+                        continue
+                    } else {
+                        clearDismissedInternal(db, p.key, p.app, p.trackingNo, p.pickupCode)
+                    }
+                }
+
+                // Match existing rows by:
+                // 1) exact pkey, OR
+                // 2) same (app, account_uid, tracking_no) when tracking_no is non-empty, OR
+                // 3) same (app, account_uid, normalized pickup_code) when at least one side lacks tracking_no
+                //    (catches tracking-less captures like PDD /api/express/cabinet/{orderSn} & CabinetSendInfo).
+                val matches = ArrayList<Parcel>()
+                val seenKeys = HashSet<String>()
+                fun addMatch(row: Parcel) {
+                    if (seenKeys.add(row.key)) matches.add(row)
+                }
+                val cols = "pkey, app, account_uid, account_label, pickup_code, barcode, code_type, " +
+                    "station, address, carrier, tracking_no, phone_tail, shelf, status, updated_at, raw"
+                if (p.trackingNo.isNotEmpty()) {
+                    db.rawQuery(
+                        "SELECT $cols FROM parcels WHERE pkey = ? OR (app = ? AND account_uid = ? AND tracking_no = ?)",
+                        arrayOf(p.key, p.app, normUid, p.trackingNo),
+                    ).use { c -> while (c.moveToNext()) addMatch(readParcel(c)) }
+                } else {
+                    db.rawQuery(
+                        "SELECT $cols FROM parcels WHERE pkey = ?",
+                        arrayOf(p.key),
+                    ).use { c -> while (c.moveToNext()) addMatch(readParcel(c)) }
+                }
+                if (normCode.isNotEmpty()) {
+                    db.rawQuery(
+                        "SELECT $cols FROM parcels WHERE app = ? AND account_uid = ? AND pickup_code <> ''",
+                        arrayOf(p.app, normUid),
+                    ).use { c ->
+                        while (c.moveToNext()) {
+                            val row = readParcel(c)
+                            if (normalizeCode(row.pickupCode) != normCode) continue
+                            val compatibleTrack = p.trackingNo.isEmpty() || row.trackingNo.isEmpty() ||
+                                p.trackingNo.equals(row.trackingNo, ignoreCase = true)
+                            if (compatibleTrack) addMatch(row)
+                        }
+                    }
+                }
+                if (matches.isNotEmpty()) {
+                    // Canonical surviving row: prefer one with trackingNo, then pdd: key, then highest status rank.
+                    matches.sortWith(
+                        compareByDescending<Parcel> { it.trackingNo.isNotEmpty() }
+                            .thenByDescending { it.key.startsWith("pdd:") }
+                            .thenByDescending { statusRank(it.status, it.raw) }
+                            .thenByDescending { it.updatedAt }
+                    )
+                    val primary = matches[0]
+                    val keepKey = primary.key
+                    var curTrack = primary.trackingNo
+                    var curCode = primary.pickupCode
+                    var curBarcode = primary.barcode
+                    var curCodeType = primary.codeType
+                    var curStation = primary.stationName.ifEmpty { if (isStationLikeName(primary.carrier)) primary.carrier else "" }
+                    var curAddr = primary.stationAddress
+                    var curCarrier = if (isStationLikeName(primary.carrier)) "" else primary.carrier
+                    var curPhone = primary.phoneTail
+                    var curShelf = primary.shelf
+                    var curStatus = primary.status
+                    var curRaw = primary.raw
+                    var curTs = primary.updatedAt
+                    var curLabel = primary.accountLabel
+
+                    // Fold any extra duplicate rows before applying the incoming update.
+                    for (i in 1 until matches.size) {
+                        val dup = matches[i]
+                        if (curTrack.isEmpty()) curTrack = dup.trackingNo
+                        if (curCode.isEmpty()) curCode = dup.pickupCode
+                        if (curBarcode.isEmpty()) curBarcode = dup.barcode
+                        if (curCodeType.isEmpty()) curCodeType = dup.codeType
+                        if (curStation.isEmpty()) curStation = dup.stationName.ifEmpty { if (isStationLikeName(dup.carrier)) dup.carrier else "" }
+                        if (curAddr.isEmpty()) curAddr = dup.stationAddress
+                        if (curCarrier.isEmpty() && !isStationLikeName(dup.carrier)) curCarrier = dup.carrier
+                        if (curPhone.isEmpty()) curPhone = dup.phoneTail
+                        if (curShelf.isEmpty()) curShelf = dup.shelf
+                        curStatus = mergeAuthoritativeStatus(curStatus, dup.status, curRaw, dup.raw)
+                        curRaw = pickRicherRaw(curRaw, dup.raw)
+                        curTs = maxOf(curTs, dup.updatedAt)
+                        if (curLabel.isEmpty()) curLabel = dup.accountLabel
+                    }
+
+                    val mergedStatus = mergeAuthoritativeStatus(curStatus, p.status, curRaw, p.raw)
+                    val mergedRaw = pickRicherRaw(curRaw, p.raw)
+                    val mergedRank = statusRank(mergedStatus, mergedRaw)
+                    if (mergedRank == 3 && isDismissedInternal(db, keepKey, p.app, p.trackingNo.ifEmpty { curTrack }, p.pickupCode.ifEmpty { curCode })) {
+                        // Existing row became picked while tombstoned -> drop it cleanly.
+                        for (m in matches) db.delete("parcels", "pkey = ?", arrayOf(m.key))
+                        continue
+                    }
+                    val nextTrack = p.trackingNo.ifEmpty { curTrack }
+                    val nextCode = p.pickupCode.ifEmpty { curCode }
+                    val nextBarcode = p.barcode.ifEmpty { curBarcode }
+                    val nextCodeType = p.codeType.ifEmpty { curCodeType }
+                    val nextStation = incStation.ifEmpty { curStation }
+                    val nextAddr = p.stationAddress.ifEmpty { curAddr }
+                    val nextCarrier = incCarrier.ifEmpty { curCarrier }
+                    val nextPhone = p.phoneTail.ifEmpty { curPhone }
+                    val nextShelf = p.shelf.ifEmpty { curShelf }
+                    val nextLabel = p.accountLabel.ifEmpty { curLabel }
+                    val fieldsChanged = matches.size > 1 ||
+                        nextTrack != primary.trackingNo ||
+                        nextCode != primary.pickupCode ||
+                        nextBarcode != primary.barcode ||
+                        nextStation != primary.stationName ||
+                        nextAddr != primary.stationAddress ||
+                        nextCarrier != primary.carrier ||
+                        nextPhone != primary.phoneTail ||
+                        nextShelf != primary.shelf ||
+                        mergedStatus != primary.status
+                    // If a tracking-less cabinet echo matches an already-complete row with zero new info,
+                    // keep the original updated_at so old picked-up parcels don't jump to the top.
+                    val nextTs = if (!fieldsChanged && p.trackingNo.isEmpty() && primary.trackingNo.isNotEmpty()) {
+                        curTs
+                    } else {
+                        maxOf(p.updatedAt, curTs)
+                    }
+                    if (fieldsChanged || nextTs != curTs || mergedRaw != primary.raw) {
+                        val cv = ContentValues().apply {
+                            put("tracking_no", nextTrack)
+                            put("pickup_code", nextCode)
+                            put("barcode", nextBarcode)
+                            put("code_type", nextCodeType)
+                            put("station", nextStation)
+                            put("address", nextAddr)
+                            put("carrier", nextCarrier)
+                            put("phone_tail", nextPhone)
+                            put("shelf", nextShelf)
+                            put("status", mergedStatus)
+                            put("raw", mergedRaw)
+                            put("account_label", nextLabel)
+                            put("updated_at", nextTs)
+                        }
+                        db.update("parcels", cv, "pkey = ?", arrayOf(keepKey))
+                    }
+                    for (i in 1 until matches.size) {
+                        db.delete("parcels", "pkey = ?", arrayOf(matches[i].key))
+                    }
+                    reconcileScreenRows(db, p)
+                    continue
+                }
+                val cleanStatus = sanitizeNumericStatus(p.status, p.raw)
+                val cv = ContentValues().apply {
+                    put("pkey", p.key)
+                    put("app", p.app)
+                    put("account_uid", normUid)
+                    put("account_label", p.accountLabel)
+                    put("pickup_code", p.pickupCode)
+                    put("barcode", p.barcode)
+                    put("code_type", p.codeType)
+                    put("station", incStation)
+                    put("address", p.stationAddress)
+                    put("carrier", incCarrier)
+                    put("tracking_no", p.trackingNo)
+                    put("phone_tail", p.phoneTail)
+                    put("shelf", p.shelf)
+                    put("status", cleanStatus)
+                    put("updated_at", p.updatedAt)
+                    put("raw", p.raw)
+                }
+                db.insertWithOnConflict("parcels", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+                reconcileScreenRows(db, p)
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+        return parcels.size
+    }
+
+    private fun sanitizeNumericStatus(status: String, raw: String): String {
+        val t = status.trim()
+        if (t.isEmpty()) return ""
+        if (t.all { it.isDigit() }) {
+            if (t == "4" && RawStatus.isCompletedOrderRaw(raw)) {
+                return "已签收"
+            }
+            return ""
+        }
+        return t
+    }
+
+    /** Lifecycle rank: UNKNOWN(0) < TRANSIT(1) < READY(2) < PICKED(3). Syncs never walk backwards. */
+    private fun statusRank(status: String, raw: String): Int {
+        val s = sanitizeNumericStatus(status, raw)
+        if (isPickedStatus(s)) return 3
+        if (s.contains("待取") || s.contains("待领") || s.contains("已到站") ||
+            s.contains("到达驿站") || s.contains("已入柜") || s.contains("在柜") || s.contains("到站")
+        ) return 2
+        if (s.isNotEmpty()) return 1
+        if (RawStatus.isPickedRaw(raw)) return 3
+        return 0
+    }
+
+    private fun mergeAuthoritativeStatus(
+        existingStatus: String,
+        incomingStatus: String,
+        existingRaw: String,
+        incomingRaw: String,
+    ): String {
+        val ex = sanitizeNumericStatus(existingStatus, existingRaw)
+        val inc = sanitizeNumericStatus(incomingStatus, incomingRaw)
+        val exRank = statusRank(ex, existingRaw)
+        val incRank = statusRank(inc, incomingRaw)
+        return when {
+            incRank > exRank -> inc.ifEmpty { if (incRank == 3) "已签收" else ex }
+            exRank > incRank -> ex.ifEmpty { if (exRank == 3) "已签收" else inc }
+            inc.isNotEmpty() -> inc
+            else -> ex
+        }
+    }
+
+    /** Never overwrite a rich logistics/trace payload with a bare e-commerce order-list object. */
+    private fun pickRicherRaw(existingRaw: String, incomingRaw: String): String {
+        if (incomingRaw.isEmpty()) return existingRaw
+        if (existingRaw.isEmpty()) return incomingRaw
+        val exHasTrace = existingRaw.contains("\"traces\"") || existingRaw.contains("\"statusTag\"") ||
+            existingRaw.contains("\"logisticStatus\"")
+        val incHasTrace = incomingRaw.contains("\"traces\"") || incomingRaw.contains("\"statusTag\"") ||
+            incomingRaw.contains("\"logisticStatus\"")
+        val incIsBareOrder = (incomingRaw.contains("\"order_goods\"") || incomingRaw.contains("\"order_amount\"")) &&
+            !incHasTrace
+        if (exHasTrace && incIsBareOrder) return existingRaw
+        return incomingRaw
+    }
+
+    /**
+     * When an authoritative PDD/Cainiao parcel arrives with the same trackingNo or pickupCode as
+     * a previously screen-captured row, remove the superseded screen duplicate so the user sees
+     * one live-tracked row with up-to-date status.
+     */
+    private fun reconcileScreenRows(db: SQLiteDatabase, auth: Parcel) {
+        if (auth.app == "screen") return
+        val normCode = normalizeCode(auth.pickupCode)
+        val hasTracking = auth.trackingNo.isNotEmpty()
+        if (!hasTracking && normCode.isEmpty()) return
+        try {
+            val dropKeys = ArrayList<String>()
+            db.rawQuery(
+                "SELECT pkey, pickup_code, tracking_no, station, carrier, shelf, phone_tail FROM parcels WHERE app = 'screen'",
+                null,
+            ).use { c ->
+                while (c.moveToNext()) {
+                    val key = c.getString(0)
+                    val sCode = normalizeCode(c.getString(1))
+                    val sTrack = c.getString(2)
+                    val matched = (hasTracking && sTrack.isNotEmpty() && sTrack.equals(auth.trackingNo, ignoreCase = true)) ||
+                        (normCode.isNotEmpty() && sCode.isNotEmpty() && sCode == normCode)
+                    if (matched) dropKeys.add(key)
+                }
+            }
+            for (k in dropKeys) {
+                db.delete("parcels", "pkey = ?", arrayOf(k))
+            }
+        } catch (_: Throwable) {
+        }
+    }
+
+    /**
+     * Ingest parcels recognized from floating screen-capture OCR.
+     * Matches existing PDD/Cainiao/Screen rows by trackingNo or normalized pickupCode so status
+     * stays reconciled and duplicates are never created.
+     */
+    fun upsertScreenParcels(parcels: List<Parcel>): ScreenIngestResult {
+        if (parcels.isEmpty()) return ScreenIngestResult(0, 0, 0, emptyList())
+        val db = writableDatabase
+        val now = System.currentTimeMillis()
+        var inserted = 0
+        var updated = 0
+        var unchanged = 0
+        val outItems = ArrayList<ScreenIngestItem>(parcels.size)
+        db.beginTransaction()
+        try {
+            val allExisting = loadAllForMatch(db).toMutableList()
+            var createdScreenRow = false
+            for (p in parcels) {
+                val normCode = normalizeCode(p.pickupCode)
+                val match = allExisting.firstOrNull { ex ->
+                    (p.trackingNo.isNotEmpty() && ex.trackingNo.equals(p.trackingNo, ignoreCase = true)) ||
+                        (normCode.isNotEmpty() && normalizeCode(ex.pickupCode) == normCode)
+                }
+                if (match != null) {
+                    val mergedStatus = mergeScreenStatus(existing = match.status, incoming = p.status, incomingRaw = p.raw, existingApp = match.app)
+                    val cv = ContentValues().apply {
+                        if (match.pickupCode.isEmpty() && p.pickupCode.isNotEmpty()) put("pickup_code", p.pickupCode)
+                        if (match.stationName.isEmpty() && p.stationName.isNotEmpty()) put("station", p.stationName)
+                        if (match.carrier.isEmpty() && p.carrier.isNotEmpty()) put("carrier", p.carrier)
+                        if (match.trackingNo.isEmpty() && p.trackingNo.isNotEmpty()) put("tracking_no", p.trackingNo)
+                        if (match.phoneTail.isEmpty() && p.phoneTail.isNotEmpty()) put("phone_tail", p.phoneTail)
+                        if (match.shelf.isEmpty() && p.shelf.isNotEmpty()) put("shelf", p.shelf)
+                        if (mergedStatus != match.status) put("status", mergedStatus)
+                    }
+                    if (cv.size() > 0) {
+                        cv.put("updated_at", maxOf(now, match.updatedAt))
+                        db.update("parcels", cv, "pkey = ?", arrayOf(match.key))
+                        updated++
+                    } else {
+                        // Already recorded with the exact same info & status — do not re-record or bump timestamp.
+                        unchanged++
+                    }
+                    outItems.add(
+                        ScreenIngestItem(
+                            key = match.key,
+                            pickupCode = p.pickupCode.ifEmpty { match.pickupCode },
+                            status = mergedStatus.ifEmpty { p.status.ifEmpty { "待取件" } },
+                            matchedExisting = true,
+                        )
+                    )
+                } else {
+                    createdScreenRow = true
+                    val effectiveStatus = p.status.ifEmpty { "待取件" }
+                    val effectiveTs = if (p.updatedAt > 0L) p.updatedAt else now
+                    val cv = ContentValues().apply {
+                        put("pkey", p.key)
+                        put("app", "screen")
+                        put("account_uid", "screen:local")
+                        put("account_label", "截屏识码")
+                        put("pickup_code", p.pickupCode)
+                        put("barcode", p.barcode)
+                        put("code_type", p.codeType.ifEmpty { "screen_ocr" })
+                        put("station", p.stationName)
+                        put("address", p.stationAddress)
+                        put("carrier", p.carrier)
+                        put("tracking_no", p.trackingNo)
+                        put("phone_tail", p.phoneTail)
+                        put("shelf", p.shelf)
+                        put("status", effectiveStatus)
+                        put("updated_at", effectiveTs)
+                        put("raw", p.raw)
+                    }
+                    db.insertWithOnConflict("parcels", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+                    allExisting.add(
+                        p.copy(
+                            app = "screen",
+                            accountUid = "screen:local",
+                            accountLabel = "截屏识码",
+                            status = effectiveStatus,
+                            updatedAt = effectiveTs,
+                        )
+                    )
+                    inserted++
+                    outItems.add(
+                        ScreenIngestItem(
+                            key = p.key,
+                            pickupCode = p.pickupCode,
+                            status = effectiveStatus,
+                            matchedExisting = false,
+                        )
+                    )
+                }
+            }
+            if (createdScreenRow) {
+                db.execSQL(
+                    "INSERT OR IGNORE INTO accounts(app, uid, label, phone, last_seen) VALUES('screen','screen:local','截屏识码','',?)",
+                    arrayOf(now),
+                )
+                db.execSQL(
+                    "UPDATE accounts SET last_seen = ? WHERE app = 'screen' AND uid = 'screen:local'",
+                    arrayOf(now),
+                )
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+        return ScreenIngestResult(inserted = inserted, updated = updated, unchanged = unchanged, items = outItems)
+    }
+
+    private fun readParcel(it: android.database.Cursor): Parcel = Parcel(
+        key = it.getString(0),
+        app = it.getString(1),
+        accountUid = it.getString(2),
+        accountLabel = it.getString(3),
+        pickupCode = it.getString(4),
+        barcode = it.getString(5),
+        codeType = it.getString(6),
+        stationName = it.getString(7),
+        stationAddress = it.getString(8),
+        carrier = it.getString(9),
+        trackingNo = it.getString(10),
+        phoneTail = it.getString(11),
+        shelf = it.getString(12),
+        status = it.getString(13),
+        updatedAt = it.getLong(14),
+        raw = it.getString(15),
+    )
+
+    private fun loadAllForMatch(db: SQLiteDatabase): List<Parcel> {
+        val out = ArrayList<Parcel>()
+        val cols = "pkey, app, account_uid, account_label, pickup_code, barcode, code_type, " +
+            "station, address, carrier, tracking_no, phone_tail, shelf, status, updated_at, raw"
+        db.rawQuery("SELECT $cols FROM parcels ORDER BY updated_at DESC", null).use { it ->
+            while (it.moveToNext()) out.add(readParcel(it))
+        }
+        return out
+    }
+
+    private fun normalizeCode(code: String): String =
+        code.filter { it.isLetterOrDigit() }.uppercase()
+
+    private fun isPickedStatus(s: String): Boolean {
+        val t = s.trim()
+        if (t.isEmpty()) return false
+        val u = t.uppercase()
+        if (u == "SIGN" || u == "SIGNED" || u == "PICKED" || u == "PICKED_UP" || u == "COLLECTED") return true
+        return t.contains("已取") || t.contains("已签收") || t.contains("已领") || t.contains("签收")
+    }
+
+    private fun mergeScreenStatus(
+        existing: String,
+        incoming: String,
+        incomingRaw: String,
+        existingApp: String,
+    ): String {
+        val incExplicit = incomingRaw.contains("\"statusExplicit\":true")
+        // Explicit "已取件" seen on screen always wins.
+        if (isPickedStatus(incoming)) return incoming
+        // If existing row from PDD/Cainiao is already picked up and OCR only defaulted to 待取件, keep picked.
+        if (isPickedStatus(existing) && !incExplicit && existingApp != "screen") return existing
+        if (incoming.isNotEmpty() && (incExplicit || existing.isEmpty())) return incoming
+        return existing.ifEmpty { incoming }
+    }
+
+    fun updateParcelStatus(key: String, status: String) {
+        val cv = ContentValues().apply {
+            put("status", status)
+            put("updated_at", System.currentTimeMillis())
+        }
+        writableDatabase.update("parcels", cv, "pkey = ?", arrayOf(key))
+    }
+
+    /**
+     * Automatically cleans up:
+     * 1. Picked-up / signed parcels older than 3 days (tombstoned so they won't auto-reimport).
+     * 2. Non-waiting parcels older than 30 days (tombstoned if picked).
+     * Returns number of rows removed.
+     */
+    fun pruneExpiredParcels(now: Long = System.currentTimeMillis()): Int {
+        val db = writableDatabase
+        var removed = 0
+        db.beginTransaction()
+        try {
+            removed = pruneExpiredInternal(db, now)
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+        return removed
+    }
+
+    private fun pruneExpiredInternal(db: SQLiteDatabase, now: Long): Int {
+        var removed = 0
+        val all = loadAllForMatch(db)
+        for (p in all) {
+            val rank = statusRank(p.status, p.raw)
+            val isPicked = rank == 3
+            val isReady = !isPicked && (rank == 2 || p.pickupCode.isNotEmpty())
+            val eventTs = ParcelTime.eventTimeMs(p.raw, p.key, fallbackTs = p.updatedAt)
+            val expiredPicked = isPicked && ParcelTime.isOlderThan(eventTs, ParcelTime.PICKED_RETENTION_MS, now)
+            val expiredOld = !isReady && ParcelTime.isOlderThan(eventTs, ParcelTime.MAX_AGE_MS, now)
+            if (expiredPicked || expiredOld) {
+                db.delete("parcels", "pkey = ?", arrayOf(p.key))
+                recordDismissedInternal(db, p.key, p.app, p.trackingNo, p.pickupCode, now)
+                removed++
+            }
+        }
+        // Keep dismissed_parcels compact: drop tombstones older than 120 days.
+        db.delete("dismissed_parcels", "dismissed_at < ?", arrayOf((now - 120L * ParcelTime.DAY_MS).toString()))
+        if (removed > 0) cleanupEmptyScreenAccount(db)
+        return removed
+    }
+
+    /**
+     * Manually clears ALL picked-up / signed parcels and tombstones them so sync/Hook
+     * will never automatically re-import them (unless a parcel is not picked/signed).
+     */
+    fun clearPickedParcels(): Int {
+        val db = writableDatabase
+        val now = System.currentTimeMillis()
+        var removed = 0
+        db.beginTransaction()
+        try {
+            val all = loadAllForMatch(db)
+            for (p in all) {
+                if (statusRank(p.status, p.raw) == 3) {
+                    db.delete("parcels", "pkey = ?", arrayOf(p.key))
+                    recordDismissedInternal(db, p.key, p.app, p.trackingNo, p.pickupCode, now)
+                    removed++
+                }
+            }
+            if (removed > 0) cleanupEmptyScreenAccount(db)
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+        return removed
+    }
+
+    /** Deletes a single parcel; if it is already picked-up/signed, tombstones it against auto-reimport. */
+    fun dismissParcel(key: String) {
+        val db = writableDatabase
+        val now = System.currentTimeMillis()
+        db.beginTransaction()
+        try {
+            val cols = "pkey, app, account_uid, account_label, pickup_code, barcode, code_type, " +
+                "station, address, carrier, tracking_no, phone_tail, shelf, status, updated_at, raw"
+            val row = db.rawQuery("SELECT $cols FROM parcels WHERE pkey = ?", arrayOf(key)).use { c ->
+                if (c.moveToFirst()) readParcel(c) else null
+            }
+            db.delete("parcels", "pkey = ?", arrayOf(key))
+            if (row != null && statusRank(row.status, row.raw) == 3) {
+                recordDismissedInternal(db, row.key, row.app, row.trackingNo, row.pickupCode, now)
+            }
+            cleanupEmptyScreenAccount(db)
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    private fun dismissTokens(key: String, app: String, trackingNo: String, pickupCode: String): List<String> {
+        val out = ArrayList<String>(3)
+        if (key.isNotEmpty()) out.add("k:$key")
+        val tn = trackingNo.trim().uppercase()
+        if (tn.isNotEmpty()) out.add("t:$tn")
+        val code = normalizeCode(pickupCode)
+        if (code.isNotEmpty()) out.add("c:$app:$code")
+        return out
+    }
+
+    private fun recordDismissedInternal(
+        db: SQLiteDatabase,
+        key: String,
+        app: String,
+        trackingNo: String,
+        pickupCode: String,
+        now: Long,
+    ) {
+        for (tok in dismissTokens(key, app, trackingNo, pickupCode)) {
+            db.execSQL("INSERT OR REPLACE INTO dismissed_parcels(token, dismissed_at) VALUES(?, ?)", arrayOf(tok, now))
+        }
+    }
+
+    private fun clearDismissedInternal(
+        db: SQLiteDatabase,
+        key: String,
+        app: String,
+        trackingNo: String,
+        pickupCode: String,
+    ) {
+        for (tok in dismissTokens(key, app, trackingNo, pickupCode)) {
+            db.delete("dismissed_parcels", "token = ?", arrayOf(tok))
+        }
+    }
+
+    private fun isDismissedInternal(
+        db: SQLiteDatabase,
+        key: String,
+        app: String,
+        trackingNo: String,
+        pickupCode: String,
+    ): Boolean {
+        val toks = dismissTokens(key, app, trackingNo, pickupCode)
+        if (toks.isEmpty()) return false
+        val placeholders = toks.joinToString(",") { "?" }
+        return db.rawQuery(
+            "SELECT 1 FROM dismissed_parcels WHERE token IN ($placeholders) LIMIT 1",
+            toks.toTypedArray(),
+        ).use { it.moveToFirst() }
+    }
+
+    /** Public helper so standalone fetchers can skip extra detail HTTP calls for already-dismissed picked parcels. */
+    fun isDismissed(key: String, app: String, trackingNo: String = "", pickupCode: String = ""): Boolean {
+        return try {
+            isDismissedInternal(readableDatabase, key, app, trackingNo, pickupCode)
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    private fun cleanupEmptyScreenAccount(db: SQLiteDatabase) {
+        val screenLeft = db.rawQuery("SELECT COUNT(*) FROM parcels WHERE app = 'screen'", null).use {
+            if (it.moveToFirst()) it.getInt(0) else 0
+        }
+        if (screenLeft == 0) {
+            db.delete("accounts", "app = 'screen' AND uid = 'screen:local'", null)
+        }
+    }
+
+    fun deleteParcel(key: String) = dismissParcel(key)
+
+    fun accounts(): List<AccountRow> {
+        val out = ArrayList<AccountRow>()
+        val c = readableDatabase.rawQuery(
+            "SELECT a.app, a.uid, a.label, a.phone, a.last_seen, " +
+                "(SELECT COUNT(*) FROM parcels p WHERE p.app = a.app AND p.account_uid = a.uid) AS cnt " +
+                "FROM accounts a ORDER BY a.last_seen DESC",
+            null,
+        )
+        c.use {
+            while (it.moveToNext()) {
+                out.add(AccountRow(it.getString(0), it.getString(1), it.getString(2), it.getString(3), it.getLong(4), it.getInt(5)))
+            }
+        }
+        return out
+    }
+
+    fun parcels(accountUid: String? = null): List<Parcel> {
+        val cols = "pkey, app, account_uid, account_label, pickup_code, barcode, code_type, " +
+            "station, address, carrier, tracking_no, phone_tail, shelf, status, updated_at, raw"
+        val c = if (accountUid == null) {
+            readableDatabase.rawQuery("SELECT $cols FROM parcels ORDER BY updated_at DESC", null)
+        } else {
+            readableDatabase.rawQuery(
+                "SELECT $cols FROM parcels WHERE account_uid = ? ORDER BY updated_at DESC",
+                arrayOf(accountUid),
+            )
+        }
+        val out = ArrayList<Parcel>(c.count.coerceAtLeast(0))
+        c.use {
+            while (it.moveToNext()) {
+                out.add(
+                    Parcel(
+                        key = it.getString(0),
+                        app = it.getString(1),
+                        accountUid = it.getString(2),
+                        accountLabel = it.getString(3),
+                        pickupCode = it.getString(4),
+                        barcode = it.getString(5),
+                        codeType = it.getString(6),
+                        stationName = it.getString(7),
+                        stationAddress = it.getString(8),
+                        carrier = it.getString(9),
+                        trackingNo = it.getString(10),
+                        phoneTail = it.getString(11),
+                        shelf = it.getString(12),
+                        status = it.getString(13),
+                        updatedAt = it.getLong(14),
+                        raw = it.getString(15),
+                    )
+                )
+            }
+        }
+        return out
+    }
+
+    fun config(): ModuleConfig {
+        val map = HashMap<String, String>()
+        readableDatabase.rawQuery("SELECT k, v FROM config", null).use {
+            while (it.moveToNext()) map[it.getString(0)] = it.getString(1)
+        }
+        return ModuleConfig(
+            guardPhone = map["guard_phone"] ?: "",
+            autoFetch = (map["auto_fetch"] ?: "1") == "1",
+            pddEtag = map["pdd_etag"] ?: "",
+            pddLat = map["pdd_lat"] ?: "",
+            cainiaoIdentityCode = map["cainiao_identity_code"] ?: "",
+            cainiaoIdentityExpire = map["cainiao_identity_expire"] ?: "",
+            cainiaoIdentityExpireAt = map["cainiao_identity_expire_at"]?.toLongOrNull() ?: 0L,
+            cainiaoCustomOutbound = map["cainiao_custom_outbound"] ?: "",
+            pddIdentityCode = map["pdd_identity_code"] ?: "",
+            pddIdentityExpireAt = map["pdd_identity_expire_at"]?.toLongOrNull() ?: 0L,
+            pddOutboundCode = map["pdd_outbound_code"] ?: "",
+        )
+    }
+
+    fun getConfig(key: String): String {
+        readableDatabase.rawQuery("SELECT v FROM config WHERE k = ?", arrayOf(key)).use {
+            return if (it.moveToFirst()) it.getString(0) ?: "" else ""
+        }
+    }
+
+    fun setConfig(key: String, value: String) {
+        val db = writableDatabase
+        db.execSQL("INSERT OR IGNORE INTO config(k, v) VALUES(?, '')", arrayOf(key))
+        db.execSQL("UPDATE config SET v = ? WHERE k = ?", arrayOf(value, key))
+        // Mirror to SharedPreferences: LSPosed exposes this exact prefs file to hooked
+        // apps through getRemotePreferences("pickup_cfg") (xposedsharedprefs metadata).
+        try {
+            ctx.getSharedPreferences("pickup_cfg", Context.MODE_PRIVATE).edit().putString(key, value).apply()
+        } catch (_: Throwable) {
+        }
+    }
+
+    fun deleteAccount(app: String, uid: String) {
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            db.delete("parcels", "app = ? AND account_uid = ?", arrayOf(app, uid))
+            db.delete("accounts", "app = ? AND uid = ?", arrayOf(app, uid))
+            try {
+                db.delete("credentials", "app = ? AND uid = ?", arrayOf(app, uid))
+            } catch (_: Throwable) {
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    fun clearAll() {
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            db.delete("parcels", null, null)
+            db.delete("accounts", null, null)
+            try {
+                db.delete("credentials", null, null)
+            } catch (_: Throwable) {
+            }
+            try {
+                db.delete("dismissed_parcels", null, null)
+            } catch (_: Throwable) {
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    fun counts(): Pair<Int, Int> {
+        val a = readableDatabase.rawQuery("SELECT COUNT(*) FROM accounts", null).use { if (it.moveToFirst()) it.getInt(0) else 0 }
+        val p = readableDatabase.rawQuery("SELECT COUNT(*) FROM parcels", null).use { if (it.moveToFirst()) it.getInt(0) else 0 }
+        return a to p
+    }
+
+    companion object {
+        const val NAME = "pickup.db"
+        const val VERSION = 10
+
+        @Volatile
+        private var inst: PickupDb? = null
+
+        @Volatile
+        private var legacyMerged: Boolean = false
+
+        fun get(ctx: Context): PickupDb {
+            inst?.let { return it }
+            synchronized(this) {
+                inst?.let { return it }
+                val db = PickupDb(ctx.applicationContext)
+                inst = db
+                return db
+            }
+        }
+    }
+}
+
+
+private object RawStatus {
+    private val ORDER_COMPLETED_RE = Regex(
+        """\\?"(combined_order_status\\?"\s*:\s*4|shipping_status\\?"\s*:\s*2)(?:\D|$)""",
+    )
+
+    fun isCompletedOrderRaw(raw: String): Boolean {
+        if (raw.isEmpty()) return false
+        if (raw.contains("\"traces\"")) return false
+        return (raw.contains("\"order_goods\"") || raw.contains("\"order_amount\"")) &&
+            ORDER_COMPLETED_RE.containsMatchIn(raw)
+    }
+
+    fun isPickedRaw(raw: String): Boolean {
+        if (raw.isEmpty()) return false
+        if (raw.contains("\"logisticStatus\":\"SIGN\"", ignoreCase = true) ||
+            raw.contains("\"logisticStatus\":\"SIGNED\"", ignoreCase = true) ||
+            raw.contains("\"logisticStatus\":\"PICKED\"", ignoreCase = true)
+        ) return true
+        if (raw.contains("\"statusTag\":\"已取件\"") || raw.contains("\"statusTag\":\"已签收\"") ||
+            raw.contains("\"statusTag\":\"已取出\"") || raw.contains("\"statusTag\":\"已领取\"")
+        ) return true
+        if (isCompletedOrderRaw(raw)) return true
+        return false
+    }
+
+    /** Map raw response fragments to a readable status when the JSON key was missed. */
+    fun statusFromRaw(raw: String): String {
+        val m = Regex("\\\"logisticStatus\\\"\\s*:\\s*\\\"([A-Za-z_]+)\\\"").find(raw)
+        if (m != null) {
+            return when (m.groupValues[1].uppercase()) {
+                "SIGN", "SIGNED", "RECEIVED" -> "已签收"
+                "PICKED", "PICKED_UP", "PICKEDUP", "COLLECTED" -> "已取件"
+                "DELIVERING", "DELIVERING_NODE", "TRANSPORT", "IN_TRANSIT" -> "运输中"
+                "CREATED", "WAIT_PICKUP" -> "待取件"
+                else -> m.groupValues[1]
+            }
+        }
+        val tag = Regex("\\\"statusTag\\\"\\s*:\\s*\\\"([^\\\"]+)\\\"").find(raw)
+        if (tag != null) {
+            val t = tag.groupValues[1]
+            if (t.isNotEmpty()) return t
+        }
+        if (isCompletedOrderRaw(raw)) {
+            return "已签收"
+        }
+        return ""
+    }
+}
