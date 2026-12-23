@@ -149,6 +149,8 @@ internal object LiveNotificationSupport {
             val dotColor = when (item.app) {
                 Apps.CAINIAO -> 0xFF1966C0.toInt()
                 Apps.PDD -> 0xFFD9482B.toInt()
+                Apps.JD -> 0xFFD63230.toInt()
+                Apps.DOUYIN -> 0xFF0E8A9B.toInt()
                 else -> 0xFF1D5D51.toInt()
             }
             sb.setSpan(ForegroundColorSpan(dotColor), dotStart, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)

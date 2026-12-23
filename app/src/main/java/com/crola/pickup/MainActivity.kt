@@ -11,6 +11,7 @@ import com.crola.pickup.live.LiveActivityManager
 import com.crola.pickup.live.LiveNotificationSupport
 import com.crola.pickup.service.AutoFetch
 import com.crola.pickup.service.KeepAliveService
+import com.crola.pickup.store.IngestHandler
 import com.crola.pickup.store.PickupDb
 import com.crola.pickup.ui.PickupApp
 import com.crola.pickup.ui.PickupController
@@ -50,6 +51,9 @@ class MainActivity : ComponentActivity() {
         // start is not competing with service creation + notification work.
         window.decorView.postDelayed({ KeepAliveService.start(applicationContext) }, 400L)
         val app = applicationContext
+        IngestHandler.onCredentialCaptured = { appCtx, _ ->
+            AutoFetch.onCredentialCaptured(appCtx)
+        }
         setContent {
             PickupTheme {
                 // The DB is opened lazily on Dispatchers.IO inside PickupController.refresh().

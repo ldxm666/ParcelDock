@@ -40,6 +40,15 @@ class KeepAliveService : Service() {
                 }
             }
         }
+        IngestHandler.onCredentialCaptured = { appCtx, _ ->
+            AutoFetch.onCredentialCaptured(appCtx)
+        }
+    }
+
+    /** Android 15+ enforces a 6h quota on dataSync FGS; stop cleanly instead of throwing. */
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        Log.i("PickupKeepAlive", "dataSync FGS timeout reached, stopping cleanly")
+        stopSelf(startId)
     }
 
     private val handler = Handler(Looper.getMainLooper())

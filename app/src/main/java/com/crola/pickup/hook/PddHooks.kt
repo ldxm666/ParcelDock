@@ -38,7 +38,7 @@ object PddHooks {
         val done = ArrayList<String>()
         done += hookCallbacks(module, cl)
         done += hookGson(module, cl)
-        done += hookModels(module, cl)
+        done += hookJsonObject(module, cl)
         done += hookCard(module, cl)
         done += hookAccount(module, cl)
         done += hookDebugHeaders(module, cl)
@@ -172,6 +172,17 @@ object PddHooks {
                                 com.crola.pickup.model.IngestPayload(app = APP, uid = "", accessToken = at)
                             )
                             module.log(Log.INFO, TAG, "AccessToken captured len=${at.length}")
+                            // Also bind AccessToken to the active account UID from pinUserFile so
+                            // ParcelDock immediately gets a full PDD credential even without manual login.
+                            readPinUserFile()?.let { (fileUid, fileTok) ->
+                                val effTok = fileTok.ifEmpty { at }
+                                if (fileUid.isNotEmpty() && effTok.isNotEmpty()) {
+                                    Capture.onAccount(APP, fileUid, logger = { msg -> module.log(Log.INFO, TAG, msg) })
+                                    Capture.onCredential(APP, fileUid, effTok, "pdd_access_token") { msg ->
+                                        module.log(Log.INFO, TAG, msg)
+                                    }
+                                }
+                            }
                         }
                     }
                 } catch (t: Throwable) {
@@ -683,8 +694,34 @@ object PddHooks {
         return sb.toString()
     }
 
+    private val lastPddIdentityRef = java.util.concurrent.atomic.AtomicReference("")
+
     private fun handle(module: XposedModule, source: String, text: String) {
+        if (text.contains("identification_code")) {
+            capturePassiveIdentityCode(module, text)
+        }
         Capture.onJson(APP, source, text) { msg -> module.log(Log.INFO, TAG, msg) }
+    }
+
+    /** Passively captures PDD's outbound identity barcode from trackbox responses (never logs code). */
+    private fun capturePassiveIdentityCode(module: XposedModule, text: String) {
+        try {
+            val root = JSONObject(text)
+            val res = root.optJSONObject("result") ?: root
+            val code = res.optString("identification_code", "").trim()
+            if (code.length in 10..64 && lastPddIdentityRef.getAndSet(code) != code) {
+                val expireMills = res.optLong("expire_mills", 600_000L).coerceIn(60_000L, 3_600_000L)
+                val meta = JSONObject()
+                    .put("identificationCode", code)
+                    .put("expireMills", expireMills)
+                    .toString()
+                StoreClient.ingest(
+                    com.crola.pickup.model.IngestPayload(app = APP, uid = "", pddIdentityJson = meta)
+                )
+                module.log(Log.INFO, TAG, "pdd identity code captured passively len=${code.length}")
+            }
+        } catch (_: Throwable) {
+        }
     }
 
     private fun hookCallbacks(module: XposedModule, cl: ClassLoader): List<String> {
@@ -721,84 +758,133 @@ object PddHooks {
         val out = ArrayList<String>()
         try {
             val g = Class.forName("com.google.gson.Gson", false, cl)
-            val m = g.getDeclaredMethod("fromJson", String::class.java, java.lang.reflect.Type::class.java)
-            module.hook(m).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept { chain ->
-                val s = chain.getArg(0) as? String
-                if (s != null && s.length < 1_500_000) handle(module, "gson.fromJson", s)
-                chain.proceed()
+            try {
+                val mType = g.getDeclaredMethod("fromJson", String::class.java, java.lang.reflect.Type::class.java)
+                module.hook(mType).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept { chain ->
+                    val s = chain.getArg(0) as? String
+                    if (s != null && s.length < 1_500_000) handle(module, "gson.fromJson(T)", s)
+                    val ret = chain.proceed()
+                    inspectModelResult(module, ret)
+                    ret
+                }
+                out.add("gson.fromJson(String,Type)")
+            } catch (t: Throwable) {
+                module.log(Log.WARN, TAG, "Gson(String,Type) hook skipped: $t")
             }
-            out.add("gson.fromJson(String,Type)")
+            try {
+                val mClass = g.getDeclaredMethod("fromJson", String::class.java, Class::class.java)
+                module.hook(mClass).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept { chain ->
+                    val s = chain.getArg(0) as? String
+                    if (s != null && s.length < 1_500_000) handle(module, "gson.fromJson(C)", s)
+                    val ret = chain.proceed()
+                    inspectModelResult(module, ret)
+                    ret
+                }
+                out.add("gson.fromJson(String,Class)")
+            } catch (t: Throwable) {
+                module.log(Log.WARN, TAG, "Gson(String,Class) hook skipped: $t")
+            }
+            // Also catch Reader-based Gson deserialization AFTER Gson populates POJO fields (never consumes Reader).
+            try {
+                val mReader = g.getDeclaredMethod("fromJson", java.io.Reader::class.java, java.lang.reflect.Type::class.java)
+                module.hook(mReader).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept { chain ->
+                    val ret = chain.proceed()
+                    inspectModelResult(module, ret)
+                    ret
+                }
+                out.add("gson.fromJson(Reader,Type)")
+            } catch (t: Throwable) {
+                module.log(Log.WARN, TAG, "Gson(Reader,Type) hook skipped: $t")
+            }
         } catch (t: Throwable) {
             module.log(Log.WARN, TAG, "Gson hook skipped: $t")
         }
         return out
     }
 
-    private fun hookModels(module: XposedModule, cl: ClassLoader): List<String> {
+    private val inJsonHook = object : ThreadLocal<Boolean>() {
+        override fun initialValue(): Boolean = false
+    }
+
+    /**
+     * Ultra-cheap selective JSONObject(String) hook for PDD endpoints that bypass CommonCallback/Gson
+     * (e.g. Lego / trackbox / express_trackbox H5 bridges). Only parses when logistics keywords appear,
+     * with a ThreadLocal guard to prevent recursion when JsonScan constructs JSONObject.
+     */
+    private fun hookJsonObject(module: XposedModule, cl: ClassLoader): List<String> {
         val out = ArrayList<String>()
-        // NewShipping.CabinetSendInfo: code (verify_code), virtualNumber, vnCabinetAddress, address
         try {
-            val cls = Class.forName(SEND_INFO, false, cl)
-            val ctor = cls.getDeclaredConstructor()
+            val ctor = JSONObject::class.java.getDeclaredConstructor(String::class.java)
             module.hook(ctor).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept { chain ->
-                val self = chain.getThisObject()
-                val r = chain.proceed()
-                if (self != null) {
-                    try {
-                        val code = field(self, "code")
-                        if (code.isNotEmpty()) {
-                            val o = JSONObject()
-                            o.put("verify_code", code)
-                            val vn = field(self, "virtualNumber")
-                            if (vn.isNotEmpty()) o.put("virtual_number", vn)
-                            val vnAddr = field(self, "vnCabinetAddress")
-                            if (vnAddr.isNotEmpty()) o.put("vn_cabinet_address", vnAddr)
-                            val addr = field(self, "address")
-                            if (addr.isNotEmpty()) o.put("cabinet_address", addr)
-                            handle(module, "model.CabinetSendInfo", JSONObject().put("cabinet_info", o).toString())
+                if (inJsonHook.get() != true) {
+                    val s = chain.getArg(0) as? String
+                    if (s != null && s.length in 32..1_500_000 && looksLikePddLogisticsJson(s)) {
+                        inJsonHook.set(true)
+                        try {
+                            handle(module, "json.ctor", s)
+                        } finally {
+                            inJsonHook.set(false)
                         }
-                    } catch (_: Throwable) {
                     }
                 }
-                r
+                chain.proceed()
             }
-            out.add("ctor.CabinetSendInfo")
+            out.add("JSONObject(String)")
         } catch (t: Throwable) {
-            module.log(Log.WARN, TAG, "CabinetSendInfo ctor skipped: $t")
-        }
-        // CabinetInfo.Result: code, address, companyName, pickupCodeTip, contactPhone, showQrCodePickUp
-        try {
-            val cls = Class.forName(CABINET_RESULT, false, cl)
-            val ctor = cls.getDeclaredConstructor()
-            module.hook(ctor).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept { chain ->
-                val self = chain.getThisObject()
-                val r = chain.proceed()
-                if (self != null) {
-                    try {
-                        val code = field(self, "code")
-                        if (code.isNotEmpty()) {
-                            val o = JSONObject()
-                            o.put("code", code)
-                            val addr = field(self, "address")
-                            if (addr.isNotEmpty()) o.put("address", addr)
-                            val company = field(self, "companyName")
-                            if (company.isNotEmpty()) o.put("companyName", company)
-                            val tip = field(self, "pickupCodeTip")
-                            if (tip.isNotEmpty()) o.put("pickupCodeTip", tip)
-                            val contact = field(self, "contactPhone")
-                            if (contact.isNotEmpty()) o.put("contactPhone", contact)
-                            handle(module, "model.CabinetInfo.Result", JSONObject().put("result", o).toString())
-                        }
-                    } catch (_: Throwable) {
-                    }
-                }
-                r
-            }
-            out.add("ctor.CabinetInfo.Result")
-        } catch (t: Throwable) {
-            module.log(Log.WARN, TAG, "CabinetInfo.Result ctor skipped: $t")
+            module.log(Log.WARN, TAG, "JSONObject hook skipped: $t")
         }
         return out
+    }
+
+    private fun looksLikePddLogisticsJson(s: String): Boolean =
+        s.contains("\"pick_code\"") ||
+            s.contains("\"pickupCodeTip\"") ||
+            s.contains("\"combine_track_list\"") ||
+            s.contains("\"package_list\"") ||
+            s.contains("\"package_out_list\"") ||
+            s.contains("\"cabinet_info\"") ||
+            s.contains("\"identification_code\"") ||
+            (s.contains("\"tracking_number\"") && s.contains("\"traces\""))
+
+    /** Inspects deserialized PDD cabinet POJOs AFTER Gson finishes populating their fields. */
+    private fun inspectModelResult(module: XposedModule, obj: Any?) {
+        if (obj == null) return
+        val name = obj.javaClass.name
+        if (name != SEND_INFO && name != CABINET_RESULT) return
+        try {
+            if (name == SEND_INFO) {
+                val code = field(obj, "code")
+                if (code.isNotEmpty()) {
+                    val o = JSONObject()
+                    o.put("verify_code", code)
+                    val vn = field(obj, "virtualNumber")
+                    if (vn.isNotEmpty()) o.put("virtual_number", vn)
+                    val vnAddr = field(obj, "vnCabinetAddress")
+                    if (vnAddr.isNotEmpty()) o.put("vn_cabinet_address", vnAddr)
+                    val addr = field(obj, "address")
+                    if (addr.isNotEmpty()) o.put("cabinet_address", addr)
+                    handle(module, "model.CabinetSendInfo", JSONObject().put("cabinet_info", o).toString())
+                }
+            } else {
+                val code = field(obj, "code")
+                if (code.isNotEmpty()) {
+                    val o = JSONObject()
+                    o.put("code", code)
+                    val addr = field(obj, "address")
+                    if (addr.isNotEmpty()) o.put("address", addr)
+                    val company = field(obj, "companyName")
+                    if (company.isNotEmpty()) o.put("companyName", company)
+                    val tip = field(obj, "pickupCodeTip")
+                    if (tip.isNotEmpty()) o.put("pickupCodeTip", tip)
+                    val contact = field(obj, "contactPhone")
+                    if (contact.isNotEmpty()) o.put("contactPhone", contact)
+                    val st = field(obj, "status")
+                    if (st.isNotEmpty()) o.put("status", st)
+                    handle(module, "model.CabinetInfo.Result", JSONObject().put("result", o).toString())
+                }
+            }
+        } catch (_: Throwable) {
+        }
     }
 
     private fun hookCard(module: XposedModule, cl: ClassLoader): List<String> {
@@ -825,86 +911,122 @@ object PddHooks {
             Class.forName(PDD_USER, false, cl)
         } catch (t: Throwable) {
             module.log(Log.WARN, TAG, "PDD user class missing: $t")
-            return out
+            null
         }
         var xMethod: java.lang.reflect.Method? = null
-        try {
-            val x = userCls.getDeclaredMethod("X")
-            xMethod = x
-            module.hook(x).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept { chain ->
-                val r = chain.proceed()
-                val uid = r as? String
-                if (!uid.isNullOrEmpty()) Capture.onAccount(APP, uid, logger = logger)
-                r
-            }
-            out.add("q1.e.X()")
-        } catch (t: Throwable) {
-            module.log(Log.WARN, TAG, "q1.e.X hook skipped: $t")
-        }
-        try {
-            val j = userCls.getDeclaredMethod(
-                "j",
-                String::class.java, String::class.java, String::class.java, String::class.java, Boolean::class.javaPrimitiveType,
-            )
-            module.hook(j).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept { chain ->
-                val r = chain.proceed()
-                // (access_token, uid, uin, login_time, bool) — never log access_token.
-                val uidArg = chain.getArg(1) as? String
-                val uinArg = chain.getArg(2) as? String
-                var uid = uidArg ?: ""
-                if (uid.isEmpty()) {
-                    uid = try {
-                        (xMethod?.invoke(null) as? String) ?: ""
-                    } catch (_: Throwable) {
-                        ""
-                    }
-                }
-                if (uid.isEmpty()) uid = uinArg ?: ""
-                if (uid.isNotEmpty()) {
-                    Capture.onAccount(APP, uid, logger = logger)
-                    // access_token is arg 0 of j(access_token, uid, uin, login_time, z).
-                    val token = chain.getArg(0) as? String
-                    if (!token.isNullOrEmpty()) {
-                        Capture.onCredential(APP, uid, token, "pdd_access_token", logger)
-                    }
-                }
-                r
-            }
-            out.add("q1.e.j(login)")
-        } catch (t: Throwable) {
-            module.log(Log.WARN, TAG, "q1.e.j hook skipped: $t")
-        }
-        // Account supplier: read uid/nickname lazily whenever a response is captured,
-        // so switching PDD accounts via login re-attribution takes effect immediately.
         val rMethod = try {
-            userCls.getDeclaredMethod("R")
+            userCls?.getDeclaredMethod("R")
         } catch (_: Throwable) {
             null
         }
+        if (userCls != null) {
+            try {
+                val x = userCls.getDeclaredMethod("X")
+                xMethod = x
+                module.hook(x).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept { chain ->
+                    val r = chain.proceed()
+                    val uid = r as? String
+                    if (!uid.isNullOrEmpty()) {
+                        Capture.onAccount(APP, uid, logger = logger)
+                        readPinUserFile()?.let { (fileUid, token) ->
+                            val effUid = fileUid.ifEmpty { uid }
+                            if (token.isNotEmpty()) Capture.onCredential(APP, effUid, token, "pdd_access_token", logger)
+                        }
+                    }
+                    r
+                }
+                out.add("q1.e.X()")
+            } catch (t: Throwable) {
+                module.log(Log.WARN, TAG, "q1.e.X hook skipped: $t")
+            }
+            try {
+                val j = userCls.getDeclaredMethod(
+                    "j",
+                    String::class.java, String::class.java, String::class.java, String::class.java, Boolean::class.javaPrimitiveType,
+                )
+                module.hook(j).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept { chain ->
+                    val r = chain.proceed()
+                    // (access_token, uid, uin, login_time, bool) — never log access_token.
+                    val uidArg = chain.getArg(1) as? String
+                    val uinArg = chain.getArg(2) as? String
+                    var uid = uidArg ?: ""
+                    if (uid.isEmpty()) {
+                        uid = try {
+                            (xMethod?.invoke(null) as? String) ?: ""
+                        } catch (_: Throwable) {
+                            ""
+                        }
+                    }
+                    if (uid.isEmpty()) uid = uinArg ?: ""
+                    if (uid.isNotEmpty()) {
+                        Capture.onAccount(APP, uid, logger = logger)
+                        // access_token is arg 0 of j(access_token, uid, uin, login_time, z).
+                        val token = chain.getArg(0) as? String
+                        if (!token.isNullOrEmpty()) {
+                            Capture.onCredential(APP, uid, token, "pdd_access_token", logger)
+                        }
+                    }
+                    r
+                }
+                out.add("q1.e.j(login)")
+            } catch (t: Throwable) {
+                module.log(Log.WARN, TAG, "q1.e.j hook skipped: $t")
+            }
+        }
+        // Account supplier: read uid/nickname lazily whenever a response is captured,
+        // falling back to plaintext pinUserFile when q1.e.X() is unavailable or changes.
         Capture.accountSupplier = {
             try {
-                val uid = (xMethod?.invoke(null) as? String) ?: ""
+                val pinData = readPinUserFile()
+                val uid = ((xMethod?.invoke(null) as? String).orEmpty()).ifEmpty { pinData?.first.orEmpty() }
                 val nick = try {
                     (rMethod?.invoke(null) as? String) ?: ""
                 } catch (_: Throwable) {
                     ""
                 }
-                if (uid.isEmpty()) {
-                    null
-                } else {
-                    // Capture the App's own AccessToken (plaintext pinUserFile in PDD's files dir)
-                    // so the module can later query this account directly, including after the
-                    // user has switched to another account.
-                    readPinUserFile()?.let { (fileUid, token) ->
-                        val effUid = fileUid.ifEmpty { uid }
-                        if (token.isNotEmpty()) Capture.onCredential(APP, effUid, token, "pdd_access_token", logger)
+                if (pinData != null) {
+                    val (fileUid, token) = pinData
+                    val effUid = fileUid.ifEmpty { uid }
+                    if (effUid.isNotEmpty() && token.isNotEmpty()) {
+                        Capture.onCredential(APP, effUid, token, "pdd_access_token", logger)
                     }
-                    AccountInfo(APP, uid, nick, "")
                 }
+                if (uid.isEmpty()) null else AccountInfo(APP, uid, nick, "")
             } catch (_: Throwable) {
                 null
             }
         }
+        // Proactive startup sync: as soon as PDD's Application context is ready, push the logged-in
+        // account + pinUserFile AccessToken to ParcelDock immediately so Hook-only users get full
+        // parcel sync even without manually logging into PDD inside ParcelDock.
+        StoreClient.addAppReadyListener {
+            Thread {
+                try {
+                    Thread.sleep(1200L)
+                    val pinData = readPinUserFile()
+                    val uidFromMethod = try {
+                        (xMethod?.invoke(null) as? String).orEmpty()
+                    } catch (_: Throwable) {
+                        ""
+                    }
+                    val nick = try {
+                        (rMethod?.invoke(null) as? String).orEmpty()
+                    } catch (_: Throwable) {
+                        ""
+                    }
+                    val uid = uidFromMethod.ifEmpty { pinData?.first.orEmpty() }
+                    val token = pinData?.second.orEmpty()
+                    if (uid.isNotEmpty()) {
+                        Capture.onAccount(APP, uid, nick, "", logger)
+                        if (token.isNotEmpty()) {
+                            Capture.onCredential(APP, uid, token, "pdd_access_token", logger)
+                        }
+                    }
+                } catch (_: Throwable) {
+                }
+            }.start()
+        }
+        out.add("pinUserFile.proactive")
         return out
     }
 

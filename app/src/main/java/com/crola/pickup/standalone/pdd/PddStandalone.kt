@@ -5,12 +5,15 @@ import android.content.Context
 import android.provider.Settings
 import android.util.Log
 import android.webkit.CookieManager
+import android.webkit.JsResult
+import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import com.crola.pickup.model.Parcel
+import com.crola.pickup.standalone.h5.H5ResponseBridge
 import com.crola.pickup.store.IngestHandler
 import com.crola.pickup.store.ParcelTime
 import com.crola.pickup.store.PickupDb
@@ -19,6 +22,8 @@ import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
+import java.security.MessageDigest
+import java.util.Locale
 
 /**
  * 拼多多「内置直取」多账号实现。
@@ -43,10 +48,24 @@ object PddStandalone {
 
     const val APP = "pdd"
     const val PKG = "com.xunmeng.pinduoduo"
-    const val H5_LOGIN_URL = "https://mobile.yangkeduo.com/login.html"
+    const val H5_LOGIN_URL = "https://mobile.yangkeduo.com/login.html?from=https%3A%2F%2Fmobile.yangkeduo.com%2Fpersonal.html"
+    const val H5_PERSONAL_URL = "https://mobile.yangkeduo.com/personal.html"
+    const val H5_ORDERS_URL = "https://mobile.yangkeduo.com/orders.html"
 
     private const val API = "https://api.pinduoduo.com"
+    private const val H5_PROXY_API = "https://mobile.yangkeduo.com/proxy/api"
     private const val UA = "Pinduoduo/8.28.0"
+    private const val H5_MOBILE_UA =
+        "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36"
+
+    private val H5_COOKIE_URLS = listOf(
+        "https://mobile.yangkeduo.com/",
+        "https://mobile.yangkeduo.com/login.html",
+        "https://mobile.yangkeduo.com/personal.html",
+        "https://mobile.yangkeduo.com/orders.html",
+        "https://yangkeduo.com/",
+        "https://m.pinduoduo.com/",
+    )
 
     data class Session(
         val accessToken: String,
@@ -105,21 +124,59 @@ object PddStandalone {
         Settings.Secure.getString(ctx.contentResolver, Settings.Secure.ANDROID_ID) ?: ""
 
     /**
-     * 从当前 WebView 的 Cookie 读 H5 会话。
-     * 【已知失败】该 token 打 App API 返回 40001，不要用它作为 fetch 的 token。
+     * 从当前 WebView 的 Cookie 读 PDD H5 会话（扫描全部 yangkeduo/pinduoduo 域）。
      */
     fun readH5Session(): Session? {
-        val cookie = CookieManager.getInstance().getCookie(H5_LOGIN_URL) ?: return null
-        val map = HashMap<String, String>()
-        for (part in cookie.split(";")) {
-            val i = part.indexOf('=')
-            if (i > 0) map[part.substring(0, i).trim()] = part.substring(i + 1).trim()
+        val cm = CookieManager.getInstance()
+        val map = LinkedHashMap<String, String>()
+        for (url in H5_COOKIE_URLS) {
+            val cookie = try {
+                cm.getCookie(url)
+            } catch (_: Throwable) {
+                null
+            } ?: continue
+            for (part in cookie.split(";")) {
+                val i = part.indexOf('=')
+                if (i > 0) {
+                    val k = part.substring(0, i).trim()
+                    val v = part.substring(i + 1).trim()
+                    if (k.isNotEmpty() && v.isNotEmpty() && !map.containsKey(k)) map[k] = v
+                }
+            }
         }
-        val token = map["PDDAccessToken"] ?: return null
-        return Session(token, map["pdd_user_id"] ?: "", map["pdd_user_uin"] ?: "", "h5-cookie")
+        val token = map["PDDAccessToken"].orEmpty()
+        if (token.isEmpty()) return null
+        val uid = map["pdd_user_id"].orEmpty().ifEmpty { "h5_" + sha1Short(token) }
+        return Session(token, uid, map["pdd_user_uin"].orEmpty(), "h5")
     }
 
-    /** H5 登录 WebView 入口，仅用于读取 H5 Cookie；该 token 不能用于 App API。 */
+    /** Extracts a PDD H5 login session directly from intercepted login/verification JSON responses. */
+    fun parseH5SessionFromJson(raw: String): Session? {
+        if (!raw.contains("access_token") && !raw.contains("PDDAccessToken")) return null
+        return try {
+            val root = JSONObject(raw)
+            val data = root.optJSONObject("result") ?: root.optJSONObject("data") ?: root
+            val token = data.optString("access_token")
+                .ifEmpty { root.optString("access_token") }
+                .trim()
+            if (token.length < 16) return null
+            val uid = data.optString("uid")
+                .ifEmpty { data.optLong("uid", 0L).takeIf { it > 0L }?.toString().orEmpty() }
+                .ifEmpty { root.optString("uid") }
+                .ifEmpty { "h5_" + sha1Short(token) }
+            val uin = data.optString("uin").ifEmpty { root.optString("uin") }.trim()
+            Session(token, uid, uin, "h5")
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    /**
+     * H5 登录 WebView 入口：
+     *  - 去除 Android WebView 默认 `; wv)` UA 标识，避免验证页误判原生桥接导致通过验证码后无响应；
+     *  - 指定 `?from=personal.html` 回跳目标并配置完整 WebChromeClient / MixedContent；
+     *  - 同时挂载只读 XHR/fetch 监听，即使验证码通过后前端未跳转也能第一时间捕获登录凭证。
+     */
     @SuppressLint("SetJavaScriptEnabled")
     fun setupH5Login(web: WebView, onSession: (Session?) -> Unit) {
         val cm = CookieManager.getInstance()
@@ -128,26 +185,56 @@ object PddStandalone {
         web.settings.apply {
             javaScriptEnabled = true
             domStorageEnabled = true
-            databaseEnabled = true
             loadWithOverviewMode = true
             useWideViewPort = true
+            javaScriptCanOpenWindowsAutomatically = true
+            setSupportMultipleWindows(false)
+            allowContentAccess = true
+            mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
             cacheMode = WebSettings.LOAD_DEFAULT
+            // Always replace Android WebView's default "; wv)" UA with clean mobile Chrome UA so
+            // PDD's psnl_verification.html runs standard H5 redirect/cookie callbacks cleanly.
+            userAgentString = H5_MOBILE_UA
         }
-        // A real mobile UA: the login page otherwise tries to bounce to the app's
-        // pinduoduo:// scheme, which WebView cannot load (ERR_UNKNOWN_URL_SCHEME).
-        val defaultUa = web.settings.userAgentString
-        if (defaultUa?.contains("Mobile") != true) {
-            web.settings.userAgentString =
-                "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36"
+        H5ResponseBridge.attach(web, onJsonResponse = { _, body ->
+            val fromJson = parseH5SessionFromJson(body)
+            if (fromJson != null) {
+                web.post { onSession(fromJson) }
+            } else {
+                cm.flush()
+                readH5Session()?.let { s -> web.post { onSession(s) } }
+            }
+        })
+        web.webChromeClient = object : WebChromeClient() {
+            override fun onJsAlert(view: WebView?, url: String?, message: String?, result: JsResult?): Boolean {
+                result?.confirm()
+                return true
+            }
+
+            override fun onJsConfirm(view: WebView?, url: String?, message: String?, result: JsResult?): Boolean {
+                result?.confirm()
+                return true
+            }
+
+            override fun onCloseWindow(window: WebView?) {
+                cm.flush()
+                val s = readH5Session()
+                if (s != null) {
+                    onSession(s)
+                } else {
+                    web.loadUrl(H5_PERSONAL_URL)
+                }
+            }
         }
         web.webViewClient = object : WebViewClient() {
             override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
                 val url = request?.url?.toString() ?: return false
-                // Only http(s) stays in the WebView. App deep links (pinduoduo://, intent://,
-                // alipays:// ...) are blocked silently instead of showing a WebView error page.
                 val http = url.startsWith("http://", true) || url.startsWith("https://", true)
                 if (!http) {
                     Log.i("PddH5Login", "blocked non-http url scheme: ${url.take(80)}")
+                    // If PDD tried to bounce back via pinduoduo:// after verification, check cookies immediately.
+                    cm.flush()
+                    readH5Session()?.let { onSession(it) }
                     return true
                 }
                 return false
@@ -163,10 +250,18 @@ object PddStandalone {
             override fun onPageFinished(view: WebView?, url: String?) {
                 super.onPageFinished(view, url)
                 cm.flush()
+                H5ResponseBridge.inject(view)
                 onSession(readH5Session())
             }
         }
         web.loadUrl(H5_LOGIN_URL)
+    }
+
+    private fun sha1Short(s: String): String {
+        val d = MessageDigest.getInstance("SHA-1").digest(s.toByteArray(Charsets.UTF_8))
+        val sb = StringBuilder(16)
+        for (i in 0 until minOf(6, d.size)) sb.append(String.format(Locale.ROOT, "%02x", d[i]))
+        return sb.toString()
     }
 
     private fun encode(s: String): String = URLEncoder.encode(s, "UTF-8")
@@ -180,8 +275,71 @@ object PddStandalone {
         etag: String,
         antiToken: String,
         body: JSONObject? = null,
+        uid: String = "",
+        preferH5Proxy: Boolean = false,
     ): Resp {
-        val conn = (URL(API + path).openConnection() as HttpURLConnection).apply {
+        if (preferH5Proxy) {
+            val h5Resp = rawRequest(
+                method = method,
+                fullUrl = buildH5ProxyUrl(path, uid),
+                token = token,
+                etag = etag,
+                antiToken = antiToken,
+                body = body,
+                h5Cookie = buildH5Cookie(token, uid),
+            )
+            if (h5Resp.code in 200..299 && h5Resp.json != null && h5Resp.json.optInt("error_code", 0) != 40001) {
+                return h5Resp
+            }
+        }
+        val appResp = rawRequest(
+            method = method,
+            fullUrl = API + path,
+            token = token,
+            etag = etag,
+            antiToken = antiToken,
+            body = body,
+            h5Cookie = "",
+        )
+        val appAuthFailed = appResp.code == 424 || appResp.json?.optInt("error_code", 0) == 40001
+        if (!preferH5Proxy && appAuthFailed) {
+            val h5Resp = rawRequest(
+                method = method,
+                fullUrl = buildH5ProxyUrl(path, uid),
+                token = token,
+                etag = etag,
+                antiToken = antiToken,
+                body = body,
+                h5Cookie = buildH5Cookie(token, uid),
+            )
+            if (h5Resp.code in 200..299 && h5Resp.json != null) return h5Resp
+        }
+        return appResp
+    }
+
+    private fun buildH5ProxyUrl(path: String, uid: String): String {
+        val cleanUid = uid.takeIf { it.isNotEmpty() && it.all { ch -> ch.isDigit() } }.orEmpty()
+        val sep = if (path.contains("?")) "&" else "?"
+        return if (cleanUid.isNotEmpty()) "$H5_PROXY_API$path${sep}pdduid=$cleanUid" else "$H5_PROXY_API$path"
+    }
+
+    private fun buildH5Cookie(token: String, uid: String): String = buildString {
+        append("PDDAccessToken=").append(token)
+        if (uid.isNotEmpty() && uid.all { it.isDigit() }) {
+            append("; pdd_user_id=").append(uid)
+        }
+    }
+
+    private fun rawRequest(
+        method: String,
+        fullUrl: String,
+        token: String,
+        etag: String,
+        antiToken: String,
+        body: JSONObject? = null,
+        h5Cookie: String = "",
+    ): Resp {
+        val conn = (URL(fullUrl).openConnection() as HttpURLConnection).apply {
             requestMethod = method
             connectTimeout = 15_000
             readTimeout = 20_000
@@ -191,10 +349,17 @@ object PddStandalone {
             conn.setRequestProperty("Content-Type", "application/json;charset=UTF-8")
             conn.setRequestProperty("AccessToken", token)
             if (etag.isNotEmpty()) conn.setRequestProperty("ETag", etag)
-            conn.setRequestProperty("Referer", "Android")
-            conn.setRequestProperty("x-pdd-info", "bold_free=&bold_product=&front=0&tz=&ccy=")
-            conn.setRequestProperty("x-app-ui", "dm=light&zm=1")
-            conn.setRequestProperty("User-Agent", UA)
+            if (h5Cookie.isNotEmpty()) {
+                conn.setRequestProperty("Cookie", h5Cookie)
+                conn.setRequestProperty("Referer", H5_ORDERS_URL)
+                conn.setRequestProperty("Origin", "https://mobile.yangkeduo.com")
+                conn.setRequestProperty("User-Agent", H5_MOBILE_UA)
+            } else {
+                conn.setRequestProperty("Referer", "Android")
+                conn.setRequestProperty("x-pdd-info", "bold_free=&bold_product=&front=0&tz=&ccy=")
+                conn.setRequestProperty("x-app-ui", "dm=light&zm=1")
+                conn.setRequestProperty("User-Agent", UA)
+            }
             if (antiToken.isNotEmpty()) conn.setRequestProperty("anti-token", antiToken)
             if (body != null) {
                 conn.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
@@ -229,7 +394,7 @@ object PddStandalone {
      * 列出账号的全部订单。已验证 type="all" 能返回全部订单（含未发货/已发货）。
      * 不要用 type="refresh"（会返回空 orders）。
      */
-    private fun fetchOrders(token: String, etag: String, antiToken: String): OrdersResult {
+    private fun fetchOrders(session: Session, etag: String, antiToken: String): OrdersResult {
         val body = JSONObject().apply {
             put("type", "all")
             put("key_word", "")
@@ -237,7 +402,8 @@ object PddStandalone {
             put("lego_cached_template", JSONObject())
             put("enabled_dark_mode", "2")
         }
-        val resp = request("POST", "/api/aristotle/order_list_v4", token, etag, antiToken, body)
+        val preferH5 = session.source.startsWith("h5", ignoreCase = true)
+        val resp = request("POST", "/api/aristotle/order_list_v4", session.accessToken, etag, antiToken, body, session.uid, preferH5)
         val root = resp.json
         if (resp.code !in 200..399 || root == null) {
             return OrdersResult(null, "order_list_v4 HTTP ${resp.code} ${resp.text.take(120)}")
@@ -251,14 +417,20 @@ object PddStandalone {
         return OrdersResult(out, "")
     }
 
+    private fun effectiveEtag(ctx: Context): String {
+        val captured = runCatching { PickupDb.get(ctx).getConfig("pdd_etag").trim() }.getOrDefault("")
+        return captured.ifEmpty { androidId(ctx) }
+    }
+
     /**
      * 拉取单个账号的订单+物流，解析 pick_code / cabinet_info。
      * 返回 AccountFetch 与解析出的 Parcel 列表；失败时 orders 为 null，error 带原因。
      */
     private fun fetchAccount(ctx: Context, session: Session, label: String): Pair<AccountFetch, List<Parcel>> {
-        val etag = androidId(ctx)
+        val etag = effectiveEtag(ctx)
         val anti = makeAntiToken(ctx, etag)
-        val ordersRes = fetchOrders(session.accessToken, etag, anti)
+        val preferH5 = session.source.startsWith("h5", ignoreCase = true)
+        val ordersRes = fetchOrders(session, etag, anti)
         val orders = ordersRes.orders
             ?: return AccountFetch(session.uid, label, 0, 0, 0, 0, ordersRes.error) to emptyList()
 
@@ -292,7 +464,7 @@ object PddStandalone {
                 "&tracking_number=" + encode(tn) +
                 "&query_type=1&entry_source=18&order_sn=" + encode(sn) +
                 "&refer_scene=1"
-            val resp = request("GET", path, session.accessToken, etag, anti)
+            val resp = request("GET", path, session.accessToken, etag, anti, null, session.uid, preferH5)
             val shipping = resp.json?.optJSONObject("shipping")
             if (resp.code !in 200..399 || shipping == null) {
                 trackFailed++
@@ -341,7 +513,7 @@ object PddStandalone {
             // Enrich with /api/express/cabinet/{order_sn}: returns station name, real pickup code
             // and scanCodeInfo even when shipping/track leaves pick_code/cabinet_info null.
             if (pick.isEmpty() || station.isEmpty()) {
-                val cabResp = request("GET", "/api/express/cabinet/${encode(sn)}?enabled_dark_mode=2", session.accessToken, etag, anti)
+                val cabResp = request("GET", "/api/express/cabinet/${encode(sn)}?enabled_dark_mode=2", session.accessToken, etag, anti, null, session.uid, preferH5)
                 val cabRes = cabResp.json?.optJSONObject("result")
                 if (cabResp.code in 200..399 && cabRes != null) {
                     val cabCode = cabRes.optString("code").takeIf { it.isNotEmpty() && it != "null" }.orEmpty()
@@ -463,7 +635,7 @@ object PddStandalone {
         if (tokens.isEmpty()) {
             return IdentityCodeResult(ok = false, error = "请先在「我的 → 拼多多登录」完成登录")
         }
-        val etag = androidId(ctx)
+        val etag = effectiveEtag(ctx)
         val anti = makeAntiToken(ctx, etag)
         val body = JSONObject().put("entry_source", "APP")
         var lastErr = "获取失败"
@@ -506,6 +678,8 @@ object PddStandalone {
                 etag,
                 anti,
                 JSONObject().put("entry_source", 1),
+                session.uid,
+                session.source.startsWith("h5", ignoreCase = true),
             )
             val combineList = resp.json?.optJSONObject("result")?.optJSONArray("combine_list") ?: return out
             val now = System.currentTimeMillis()
@@ -578,6 +752,8 @@ object PddStandalone {
                 etag,
                 anti,
                 JSONObject().put("entry_source", "APP").put("page", 1).put("size", 20),
+                session.uid,
+                session.source.startsWith("h5", ignoreCase = true),
             )
             val result = resp.json?.optJSONObject("result") ?: return out
             // 1. Waiting-pickup packages (if returned under package_list / waiting_list / combine_list)
@@ -821,7 +997,23 @@ object PddStandalone {
         // Refresh PDD global outbound identity code alongside parcel sync.
         runCatching { fetchIdentityCode(ctx) }
         val db = PickupDb.get(ctx)
-        val creds = db.credentials(APP)
+        val creds = db.credentials(APP).toMutableList()
+        if (creds.isEmpty()) {
+            val hookTok = db.getConfig("pdd_access_token").trim()
+            if (hookTok.isNotEmpty()) {
+                val fallbackUid = db.accounts().firstOrNull { it.app == APP && it.uid.isNotEmpty() }?.uid ?: "hook_default"
+                creds.add(
+                    com.crola.pickup.store.CredentialRow(
+                        app = APP,
+                        uid = fallbackUid,
+                        token = hookTok,
+                        kind = "pdd_hook_token",
+                        updatedAt = System.currentTimeMillis(),
+                        label = "拼多多 Hook",
+                    )
+                )
+            }
+        }
         val out = ArrayList<AccountFetch>(creds.size)
         for (c in creds) {
             val label = c.label.ifEmpty { c.uid.take(8) }
@@ -862,10 +1054,15 @@ object PddStandalone {
         return true
     }
 
-    /** H5 登录成功后的会话入库（kind=h5），供账号列表展示。 */
+    /** H5 登录成功后的会话入库（kind=h5），供账号列表展示与直连拉取。 */
     fun saveH5Session(ctx: Context, s: Session): Boolean {
-        if (s.uid.isBlank() || s.accessToken.isBlank()) return false
-        PickupDb.get(ctx).upsertCredential(APP, s.uid, s.accessToken, "h5", System.currentTimeMillis())
+        if (s.accessToken.isBlank()) return false
+        val effUid = s.uid.trim().ifEmpty { "h5_" + sha1Short(s.accessToken) }
+        val now = System.currentTimeMillis()
+        val db = PickupDb.get(ctx)
+        db.upsertCredential(APP, effUid, s.accessToken, "h5", now)
+        db.upsertAccount(APP, effUid, "", "", now)
+        IngestHandler.notifyDataChanged(ctx)
         return true
     }
 

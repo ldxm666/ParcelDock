@@ -107,6 +107,8 @@ data class IngestPayload(
     val appHeaders: String = "",
     /** Passive Cainiao identity-code / offline-TOTP seed metadata captured from MTOP responses. */
     val cainiaoIdentityJson: String = "",
+    /** Passive PDD outbound identity barcode metadata captured from trackbox responses. */
+    val pddIdentityJson: String = "",
 ) {
     fun toJson(): String {
         val root = JSONObject()
@@ -131,6 +133,7 @@ data class IngestPayload(
         if (appMeta.isNotEmpty()) root.put("appMeta", appMeta)
         if (appHeaders.isNotEmpty()) root.put("appHeaders", appHeaders)
         if (cainiaoIdentityJson.isNotEmpty()) root.put("cainiaoIdentityJson", cainiaoIdentityJson)
+        if (pddIdentityJson.isNotEmpty()) root.put("pddIdentityJson", pddIdentityJson)
         val arr = JSONArray()
         parcels.forEach { arr.put(it.toJson()) }
         root.put("parcels", arr)
@@ -161,14 +164,20 @@ data class ModuleConfig(
 object Apps {
     const val PDD = "pdd"
     const val CAINIAO = "cainiao"
+    const val JD = "jd"
+    const val DOUYIN = "douyin"
     const val SCREEN = "screen"
 
     const val PKG_PDD = "com.xunmeng.pinduoduo"
     const val PKG_CAINIAO = "com.cainiao.wireless"
+    const val PKG_JD = "com.jd.jdlogistic"
+    const val PKG_DOUYIN = "com.ss.android.ugc.livelite"
 
     fun label(app: String): String = when (app) {
         PDD -> "拼多多"
         CAINIAO -> "菜鸟"
+        JD -> "京东快递"
+        DOUYIN -> "抖音商城"
         SCREEN -> "截屏识码"
         else -> app
     }

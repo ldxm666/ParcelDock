@@ -12,6 +12,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.isImeVisible
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -390,26 +391,47 @@ private fun PddStandaloneScreen(app: Context, extras: PddExtras, onBack: () -> U
             properties = DialogProperties(usePlatformDefaultWidth = false),
         ) {
             val web = remember { WebView(context) }
-            DisposableEffect(web) {
-                PddStandalone.setupH5Login(web) { s ->
+            var savedOnce by remember { mutableStateOf(false) }
+
+            fun handleSession(s: PddStandalone.Session?) {
+                if (s == null || savedOnce) return
+                savedOnce = true
+                scope.launch {
+                    h5Open = false
+                    val saved = withContext(Dispatchers.IO) {
+                        runCatching { PddStandalone.saveH5Session(app, s) }.getOrDefault(false)
+                    }
+                    statusLine = if (saved) {
+                        "H5 已登录：已保存账号（尾号 ${s.uid.takeLast(4)}），正在同步包裹…"
+                    } else {
+                        "H5 登录成功但未能写入凭证"
+                    }
+                    Log.i(LOG_TAG, "h5 login saved=$saved uidTail=${s.uid.takeLast(4)} tokenLen=${s.accessToken.length}")
+                    reloadCreds()
+                    if (saved) startRefreshAll()
+                }
+            }
+
+            // Poll cookies every 1s while dialog is open so SPA / post-captcha XHR logins
+            // that do not trigger onPageFinished are captured immediately.
+            LaunchedEffect(web) {
+                while (h5Open && !savedOnce) {
+                    delay(1000L)
+                    val s = runCatching { PddStandalone.readH5Session() }.getOrNull()
                     if (s != null) {
-                        scope.launch {
-                            h5Open = false
-                            val saved = withContext(Dispatchers.IO) {
-                                runCatching { PddStandalone.saveH5Session(app, s) }.getOrDefault(false)
-                            }
-                            statusLine = if (saved) {
-                                "H5 已登录：已保存账号 uid=${s.uid}"
-                            } else {
-                                "H5 登录成功但未取到 uid/token"
-                            }
-                            Log.i(LOG_TAG, "h5 login saved=$saved uid=${s.uid} tokenLen=${s.accessToken.length}")
-                            reloadCreds()
-                        }
+                        handleSession(s)
+                        break
                     }
                 }
+            }
+
+            DisposableEffect(web) {
+                PddStandalone.setupH5Login(web) { s -> handleSession(s) }
                 onDispose {
-                    runCatching { web.destroy() }
+                    runCatching {
+                        web.loadUrl("about:blank")
+                        web.destroy()
+                    }
                 }
             }
             val sheetShape = RoundedCornerShape(Radius.sheet)
@@ -417,29 +439,49 @@ private fun PddStandaloneScreen(app: Context, extras: PddExtras, onBack: () -> U
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(20.dp)
+                    .fillMaxHeight(0.88f)
+                    .padding(horizontal = 14.dp, vertical = 18.dp)
                     .clip(sheetShape)
                     .background(c.surface)
                     .border(1.dp, c.hairline, sheetShape)
-                    .padding(16.dp),
+                    .padding(14.dp),
             ) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Column(Modifier.weight(1f)) {
-                        Text("H5 登录", style = Type.title, color = c.ink)
-                        Text("登录成功后自动保存账号", style = Type.caption, color = c.inkFaint)
+                        Text("拼多多 H5 登录", style = Type.title, color = c.ink)
+                        Text("通过验证或登录成功后自动保存并同步", style = Type.caption, color = c.inkFaint)
                     }
+                    RowAction(
+                        label = "刷新",
+                        color = c.inkSoft,
+                        onClick = { web.reload() },
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    RowAction(
+                        label = "检测登录",
+                        color = c.accent,
+                        onClick = {
+                            val s = runCatching { PddStandalone.readH5Session() }.getOrNull()
+                            if (s != null) {
+                                handleSession(s)
+                            } else {
+                                web.loadUrl(PddStandalone.H5_PERSONAL_URL)
+                            }
+                        },
+                    )
+                    Spacer(Modifier.width(6.dp))
                     CircleIconButton(
                         icon = PickupIcons.Close,
                         contentDescription = "关闭",
                         onClick = { h5Open = false },
                     )
                 }
-                Spacer(Modifier.height(12.dp))
+                Spacer(Modifier.height(10.dp))
                 AndroidView(
                     factory = { web },
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(460.dp)
+                        .weight(1f)
                         .clip(webShape)
                         .border(1.dp, c.hairline, webShape),
                 )

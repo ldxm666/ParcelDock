@@ -22,6 +22,13 @@ object IngestHandler {
     @Volatile
     var onParcelsChanged: ((Context) -> Unit)? = null
 
+    /**
+     * Optional hook invoked when a new or updated login credential arrives from Hook ingest,
+     * allowing the module app to trigger an automatic full API sync right away.
+     */
+    @Volatile
+    var onCredentialCaptured: ((Context, String) -> Unit)? = null
+
     /** UI / service observers notified whenever local parcel or outbound-code state changes. */
     private val dataListeners = CopyOnWriteArraySet<() -> Unit>()
 
@@ -57,16 +64,24 @@ object IngestHandler {
     fun dispatch(ctx: Context, payload: String?) {
         val db = PickupDb.get(ctx)
         val res = ingest(db, payload)
-        if (res.getInt("parcels", 0) > 0 || res.getBoolean("identityUpdated", false)) {
+        if (res.getInt("parcels", 0) > 0 || res.getBoolean("identityUpdated", false) || res.getBoolean("credUpdated", false)) {
             notifyDataChanged(ctx)
+        }
+        val credApp = res.getString("credApp").orEmpty()
+        if (res.getBoolean("credUpdated", false) && credApp.isNotEmpty()) {
+            runCatching { onCredentialCaptured?.invoke(ctx.applicationContext, credApp) }
         }
     }
 
     fun handle(ctx: Context, payload: String?): Bundle {
         val db = PickupDb.get(ctx)
         val res = ingest(db, payload)
-        if (res.getInt("parcels", 0) > 0 || res.getBoolean("identityUpdated", false)) {
+        if (res.getInt("parcels", 0) > 0 || res.getBoolean("identityUpdated", false) || res.getBoolean("credUpdated", false)) {
             notifyDataChanged(ctx)
+        }
+        val credApp = res.getString("credApp").orEmpty()
+        if (res.getBoolean("credUpdated", false) && credApp.isNotEmpty()) {
+            runCatching { onCredentialCaptured?.invoke(ctx.applicationContext, credApp) }
         }
         return res
     }
@@ -94,12 +109,14 @@ object IngestHandler {
             val appMeta = root.optString("appMeta")
             val appHeaders = root.optString("appHeaders")
             val cainiaoIdentityJson = root.optString("cainiaoIdentityJson")
+            val pddIdentityJson = root.optString("pddIdentityJson")
             val hasDeviceEnv = etag.isNotEmpty() || lat.isNotEmpty() || cookie.isNotEmpty() ||
                 deviceId.isNotEmpty() || ua.isNotEmpty() || xPddInfo.isNotEmpty() || xAppUi.isNotEmpty() ||
                 headersJson.isNotEmpty() || accessToken.isNotEmpty() ||
                 appCookie.isNotEmpty() || appMeta.isNotEmpty() || appHeaders.isNotEmpty() ||
-                cainiaoIdentityJson.isNotEmpty()
+                cainiaoIdentityJson.isNotEmpty() || pddIdentityJson.isNotEmpty()
             var identityUpdated = false
+            var credUpdated = false
             if (app == Apps.PDD && hasDeviceEnv) {
                 if (etag.isNotEmpty()) db.setConfig("pdd_etag", etag)
                 if (lat.isNotEmpty()) db.setConfig("pdd_lat", lat)
@@ -109,7 +126,29 @@ object IngestHandler {
                 if (xPddInfo.isNotEmpty()) db.setConfig("pdd_x_pdd_info", xPddInfo)
                 if (xAppUi.isNotEmpty()) db.setConfig("pdd_x_app_ui", xAppUi)
                 if (headersJson.isNotEmpty()) db.setConfig("pdd_headers", headersJson)
-                if (accessToken.isNotEmpty()) db.setConfig("pdd_access_token", accessToken)
+                if (accessToken.isNotEmpty()) {
+                    val prevTok = db.getConfig("pdd_access_token")
+                    db.setConfig("pdd_access_token", accessToken)
+                    // If user never logged into PDD manually inside ParcelDock, capturing a live
+                    // AccessToken from Hook is enough to trigger standalone API sync too.
+                    if (prevTok != accessToken) {
+                        val existingPdd = db.accounts().firstOrNull {
+                            it.app == Apps.PDD && !it.uid.startsWith("phone:") && it.uid != "unknown"
+                        }
+                        if (existingPdd != null) {
+                            val prevCred = db.credentials(Apps.PDD).firstOrNull { it.uid == existingPdd.uid }
+                            if (prevCred == null || prevCred.token != accessToken) {
+                                db.upsertCredential(Apps.PDD, existingPdd.uid, accessToken, "pdd_access_token", System.currentTimeMillis())
+                                credUpdated = true
+                            }
+                        } else if (db.credentials(Apps.PDD).isEmpty()) {
+                            credUpdated = true
+                        }
+                    }
+                }
+                if (pddIdentityJson.isNotEmpty()) {
+                    identityUpdated = savePassivePddIdentity(db, pddIdentityJson) || identityUpdated
+                }
             }
             if (app == Apps.CAINIAO && hasDeviceEnv) {
                 if (appCookie.isNotEmpty()) db.setConfig("cainiao_app_cookie", appCookie)
@@ -123,16 +162,28 @@ object IngestHandler {
             // Normalize the standalone-login prefix so hook captures and standalone
             // captures attribute to the same account row.
             if (app == Apps.CAINIAO && uid.startsWith("cn:")) uid = uid.removePrefix("cn:")
-            // Guard against older hook builds still running in target apps before restart:
-            // never allow synthetic "phone:*" or "unknown" UIDs to create phantom accounts.
+            val arr = root.optJSONArray("parcels")
+            val hasIncomingParcels = arr != null && arr.length() > 0
+            // Guard against older hook builds or pre-login captures: never allow synthetic
+            // "phone:*" accounts, and collapse "unknown" into an existing real account when one
+            // exists. If no real account exists yet but real Hook parcels arrived, store them under
+            // a temporary "hook_default" bucket that auto-merges once the real UID is seen.
             if (uid.startsWith("phone:") || uid == "unknown") {
                 val existingReal = db.accounts().firstOrNull {
-                    it.app == app && !it.uid.startsWith("phone:") && it.uid != "unknown"
+                    it.app == app && !it.uid.startsWith("phone:") && it.uid != "unknown" && it.uid != HOOK_FALLBACK_UID
                 }
                 if (existingReal != null) {
                     uid = existingReal.uid
+                } else if (hasIncomingParcels) {
+                    uid = HOOK_FALLBACK_UID
                 } else {
-                    return Bundle().apply { putBoolean("ok", true); putInt("parcels", 0) }
+                    return Bundle().apply {
+                        putBoolean("ok", true)
+                        putInt("parcels", 0)
+                        putBoolean("identityUpdated", identityUpdated)
+                        putBoolean("credUpdated", credUpdated)
+                        if (credUpdated) putString("credApp", app)
+                    }
                 }
             }
             if (uid.isEmpty()) {
@@ -140,6 +191,8 @@ object IngestHandler {
                     return Bundle().apply {
                         putBoolean("ok", true)
                         putBoolean("identityUpdated", identityUpdated)
+                        putBoolean("credUpdated", credUpdated)
+                        if (credUpdated) putString("credApp", app)
                     }
                 }
                 return Bundle().apply { putBoolean("ok", false); putString("error", "no uid") }
@@ -149,20 +202,29 @@ object IngestHandler {
                 // Merge the legacy "cn:<uid>" row written by early standalone builds.
                 db.mergeAccount(app, "cn:$uid", uid)
             }
-            val incomingLabel = root.optString("label").let { if (it.startsWith("尾号")) "" else it }
+            if (uid != HOOK_FALLBACK_UID) {
+                // Merge any early Hook parcels captured before the real UID was observed.
+                db.mergeAccount(app, HOOK_FALLBACK_UID, uid)
+            }
+            val incomingLabel = root.optString("label").let {
+                when {
+                    it.startsWith("尾号") -> ""
+                    it.isEmpty() && uid == HOOK_FALLBACK_UID -> "${Apps.label(app)} Hook"
+                    else -> it
+                }
+            }
             // Never let a parcel's station contactPhone overwrite the PDD account phone.
             val incomingPhone = if (app == Apps.PDD) "" else root.optString("phone")
             db.upsertAccount(app, uid, incomingLabel, incomingPhone, now)
             val token = root.optString("token")
             if (token.isNotEmpty()) {
+                val prevCred = db.credentials(app).firstOrNull { it.uid == uid }
+                if (prevCred == null || prevCred.token != token) {
+                    credUpdated = true
+                }
                 db.upsertCredential(app, uid, token, root.optString("tokenKind"), now)
             }
-            // Login-state-first policy: once valid login credentials exist for this app, authoritative
-            // parcel lists come directly from logged-in API sync (PddStandalone / CainiaoFetcher).
-            // Only let Hook parcels through when they contribute a genuine unpicked waiting pickupCode
-            // (so noisy historical/duplicate/tracking-less Hook traffic is excluded cleanly).
             val hasSavedCred = db.credentials(app).any { it.token.isNotEmpty() }
-            val arr = root.optJSONArray("parcels")
             val parcels = ArrayList<Parcel>()
             if (arr != null) {
                 for (i in 0 until arr.length()) {
@@ -178,6 +240,8 @@ object IngestHandler {
                 putBoolean("ok", true)
                 putInt("parcels", n)
                 putBoolean("identityUpdated", identityUpdated)
+                putBoolean("credUpdated", credUpdated)
+                if (credUpdated) putString("credApp", app)
             }
         } catch (t: Throwable) {
             Bundle().apply { putBoolean("ok", false); putString("error", t.toString()) }
@@ -236,12 +300,30 @@ object IngestHandler {
         }
     }
 
+    /** Persists passively captured PDD outbound identity barcode from Hook traffic. */
+    private fun savePassivePddIdentity(db: PickupDb, raw: String): Boolean {
+        return try {
+            val o = JSONObject(raw)
+            val code = o.optString("identificationCode", "").trim()
+            if (code.length !in 10..64) return false
+            val now = System.currentTimeMillis()
+            val expireMills = o.optLong("expireMills", 600_000L).coerceIn(60_000L, 3_600_000L)
+            db.setConfig("pdd_identity_code", code)
+            db.setConfig("pdd_identity_expire_at", (now + expireMills).toString())
+            true
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    private const val HOOK_FALLBACK_UID = "hook_default"
+
     /**
      * Gatekeeper inside the module process so even a not-yet-restarted hooked target app
      * cannot pollute the DB with historical e-commerce order rows, search echoes, numeric
      * status codes ("4"/"20"), or buyer home addresses masquerading as pickup stations.
      */
-    private fun sanitizeIncomingHookParcel(
+    internal fun sanitizeIncomingHookParcel(
         p: Parcel,
         canonicalUid: String,
         canonicalLabel: String,
@@ -280,18 +362,21 @@ object IngestHandler {
             Regex("\"status\"\\s*:\\s*3(?:\\D|$)").containsMatchIn(raw)
         val effectivePicked = pickedLike || pddCabinetPicked
 
-        // 4. Login-state-first gate: when valid login credentials already sync this account via API,
-        //    exclude redundant Hook traffic so extra/duplicate/historical rows are never injected.
-        if (hasSavedCred) {
-            // For PDD: standalone API already queries order_list + shipping/track + cabinet/{sn} + trackbox.
-            // Ignore tracking-less Hook cabinet echoes and already-picked Hook traffic completely.
-            if (p.app == Apps.PDD) {
-                if (effectivePicked || p.trackingNo.isEmpty() || p.pickupCode.isEmpty()) return null
-            } else if (p.app == Apps.CAINIAO) {
-                // For Cainiao: standalone H5 API fetches the full list; Hook is only needed to capture
-                // live unpicked pickup codes that H5 masks behind needSms.
-                if (effectivePicked || p.pickupCode.isEmpty()) return null
-            }
+        // 4. Smart Hook filter: allow genuine PDD Hook parcels (unpicked pickup codes even without
+        //    trackingNo, plus real logistics/transit/station rows carrying trackingNo) so Hook-only
+        //    users get complete parcel imports even before/without manual login. Only exclude noisy
+        //    tracking-less picked-up echoes (which duplicate already-picked rows).
+        if (p.app == Apps.PDD) {
+            val hasLogisticsSignal = raw.contains("\"traces\"") ||
+                p.stationName.isNotEmpty() ||
+                p.carrier.isNotEmpty() ||
+                cleanStatus.isNotEmpty()
+            if (effectivePicked && p.trackingNo.isEmpty()) return null
+            if (p.pickupCode.isEmpty() && (p.trackingNo.isEmpty() || !hasLogisticsSignal)) return null
+        } else if (hasSavedCred && p.app == Apps.CAINIAO) {
+            // For Cainiao: standalone H5 API fetches the full list; Hook supplements live unpicked
+            // pickup codes that H5 masks behind needSms, plus real station parcels.
+            if (effectivePicked || (p.pickupCode.isEmpty() && p.stationName.isEmpty())) return null
         }
 
         // 5. Retention gate: exclude picked > 3 days and non-ready > 30 days.

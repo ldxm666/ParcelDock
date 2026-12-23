@@ -12,8 +12,8 @@ android {
         applicationId = "io.github.ldxm666.parceldock"
         minSdk = 28
         targetSdk = 35
-        versionCode = 10001
-        versionName = "1.0.1"
+        versionCode = 10002
+        versionName = "1.0.2"
         // Match existing arm64-v8a jniLibs and drop ~29 MB of unused x86/x86_64/32-bit ML Kit libs.
         ndk {
             abiFilters += listOf("arm64-v8a")

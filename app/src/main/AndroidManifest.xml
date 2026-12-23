@@ -76,6 +76,18 @@
             android:label="PDD 直取" />
 
         <activity
+            android:name=".standalone.jd.JdStandaloneActivity"
+            android:exported="false"
+            android:windowSoftInputMode="adjustResize"
+            android:label="京东快递登录" />
+
+        <activity
+            android:name=".standalone.douyin.DouyinStandaloneActivity"
+            android:exported="false"
+            android:windowSoftInputMode="adjustResize"
+            android:label="抖音商城登录" />
+
+        <activity
             android:name=".ui.live.LiveActivityTestActivity"
             android:exported="false"
             android:label="灵动岛与实时活动" />

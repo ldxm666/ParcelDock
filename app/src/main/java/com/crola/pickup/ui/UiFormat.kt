@@ -38,6 +38,8 @@ fun appLabel(app: String): String = if (app.isEmpty()) "未知来源" else Apps.
 fun appColor(app: String, c: PickupColors): androidx.compose.ui.graphics.Color = when (app) {
     Apps.PDD -> c.pdd
     Apps.CAINIAO -> c.cainiao
+    Apps.JD -> c.jd
+    Apps.DOUYIN -> c.douyin
     Apps.SCREEN -> c.accent
     else -> c.inkFaint
 }

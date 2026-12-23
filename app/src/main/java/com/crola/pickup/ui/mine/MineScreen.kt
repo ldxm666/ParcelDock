@@ -370,30 +370,58 @@ fun MineScreen(
                         )
                     }
                     CardDivider()
-                    Row(
+                    Column(
                         modifier = Modifier
                             .fillMaxWidth()
                             .padding(horizontal = 12.dp, vertical = 10.dp),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        AddAccountButton(
-                            dotColor = c.cainiao,
-                            label = "菜鸟 / 淘宝登录",
-                            onClick = {
-                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                openClass("com.crola.pickup.standalone.StandaloneActivity")
-                            },
-                            modifier = Modifier.weight(1f),
-                        )
-                        AddAccountButton(
-                            dotColor = c.pdd,
-                            label = "拼多多登录",
-                            onClick = {
-                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                openClass("com.crola.pickup.standalone.pdd.PddStandaloneActivity")
-                            },
-                            modifier = Modifier.weight(1f),
-                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            AddAccountButton(
+                                dotColor = c.cainiao,
+                                label = "菜鸟 / 淘宝登录",
+                                onClick = {
+                                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    openClass("com.crola.pickup.standalone.StandaloneActivity")
+                                },
+                                modifier = Modifier.weight(1f),
+                            )
+                            AddAccountButton(
+                                dotColor = c.pdd,
+                                label = "拼多多登录",
+                                onClick = {
+                                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    openClass("com.crola.pickup.standalone.pdd.PddStandaloneActivity")
+                                },
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            AddAccountButton(
+                                dotColor = c.jd,
+                                label = "京东快递登录",
+                                onClick = {
+                                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    openClass("com.crola.pickup.standalone.jd.JdStandaloneActivity")
+                                },
+                                modifier = Modifier.weight(1f),
+                            )
+                            AddAccountButton(
+                                dotColor = c.douyin,
+                                label = "抖音商城登录",
+                                onClick = {
+                                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    openClass("com.crola.pickup.standalone.douyin.DouyinStandaloneActivity")
+                                },
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
                     }
                 }
             }
@@ -501,7 +529,7 @@ fun MineScreen(
             item(key = "mine-foot", contentType = "foot") {
                 Spacer(Modifier.height(18.dp))
                 Text(
-                    text = "ParcelDock · 取件码助手 v1.0.1",
+                    text = "ParcelDock · 取件码助手 v1.0.2",
                     style = Type.caption,
                     color = c.inkFaint,
                     modifier = Modifier.fillMaxWidth(),
@@ -555,7 +583,7 @@ fun MineScreen(
     if (confirmClear) {
         ConfirmDialog(
             title = "清空本地数据",
-            message = "将删除已采集的账号、取件码与登录凭证，不影响手机上的拼多多 / 菜鸟，也无法恢复。",
+            message = "将删除已采集的账号、取件码与登录凭证，不影响手机上的各快递 / 电商 App，也无法恢复。",
             confirmLabel = "清空",
             onDismiss = { confirmClear = false },
             onConfirm = {
@@ -632,7 +660,7 @@ private fun AuthorProfileCard(
             )
             Spacer(Modifier.height(2.dp))
             Text(
-                text = "ParcelDock v1.0.1 · 开源仓库",
+                text = "ParcelDock v1.0.2 · 开源仓库",
                 style = Type.caption.copy(fontWeight = FontWeight.Medium),
                 color = c.accent,
                 maxLines = 1,

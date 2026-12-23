@@ -3,10 +3,17 @@ package com.crola.pickup.service
 import android.content.Context
 import android.util.Log
 import com.crola.pickup.live.LiveActivityManager
+import com.crola.pickup.model.Apps
 import com.crola.pickup.standalone.cainiao.CainiaoCredential
 import com.crola.pickup.standalone.cainiao.CainiaoFetcher
 import com.crola.pickup.standalone.cainiao.CainiaoOutbound
 import com.crola.pickup.standalone.cainiao.TaobaoAuth
+import com.crola.pickup.standalone.douyin.DouyinAuth
+import com.crola.pickup.standalone.douyin.DouyinCredential
+import com.crola.pickup.standalone.douyin.DouyinFetcher
+import com.crola.pickup.standalone.jd.JdAuth
+import com.crola.pickup.standalone.jd.JdCredential
+import com.crola.pickup.standalone.jd.JdFetcher
 import com.crola.pickup.standalone.pdd.PddStandalone
 import com.crola.pickup.store.IngestHandler
 import com.crola.pickup.store.PickupDb
@@ -39,9 +46,25 @@ object AutoFetch {
         }
     }
     private const val RESUME_DELAY_MS = 1500L
+    private const val CRED_TRIGGER_MIN_MS = 15_000L
     private val running = AtomicBoolean(false)
     @Volatile
     private var lastRun = 0L
+    @Volatile
+    private var lastCredTrigger = 0L
+
+    /** Triggered when Hook captures a fresh credential so parcels sync immediately without manual login. */
+    fun onCredentialCaptured(ctx: Context) {
+        val now = System.currentTimeMillis()
+        if (now - lastCredTrigger < CRED_TRIGGER_MIN_MS) return
+        lastCredTrigger = now
+        val app = ctx.applicationContext
+        try {
+            worker.schedule({ runAsync(app) }, 800L, TimeUnit.MILLISECONDS)
+        } catch (_: Throwable) {
+            runAsync(app)
+        }
+    }
 
     /** Fire-and-forget, throttled and deferred so it never lands on the first frame. */
     fun maybeRun(ctx: Context) {
@@ -91,16 +114,17 @@ object AutoFetch {
         val summary = StringBuilder(if (tail.isNotEmpty()) "guard=***$tail" else "login-sync")
         var refreshed = 0
 
-        // 拼多多: token-based, one fetch per stored credential.
+        // 拼多多: token-based, one fetch per stored credential (also supports Hook-captured fallback token).
         val pddCreds = db.credentials("pdd").filter { shouldRefresh("pdd", it.uid) }
-        if (pddCreds.isNotEmpty()) {
+        val hasPddHookToken = db.getConfig("pdd_access_token").isNotBlank()
+        if (pddCreds.isNotEmpty() || hasPddHookToken) {
             val res = try {
                 PddStandalone.fetchAndStoreAll(ctx)
             } catch (t: Throwable) {
                 Log.w(TAG, "pdd fetch threw: ${t.message}")
                 emptyList()
             }
-            refreshed += res.count { it.error.isEmpty() || it.withCode > 0 }
+            refreshed += res.count { it.error.isEmpty() || it.withCode > 0 || it.parcels > 0 }
             summary.append(" pdd=").append(res.joinToString(",") { "${it.uid.takeLast(4)}:${if (it.error.isEmpty()) "ok" else "err"}" })
         }
 
@@ -136,6 +160,41 @@ object AutoFetch {
             if (needCnCode) {
                 runCatching { CainiaoOutbound.fetchIdentityCode(ctx, allowBrokerFallback = false) }
             }
+        }
+
+        // 京东快递: H5 cookie snapshot per saved account.
+        val jdCreds = db.credentials(Apps.JD).filter { shouldRefresh(Apps.JD, it.uid) }
+        if (jdCreds.isNotEmpty()) {
+            var jdWritten = 0
+            var jdOk = 0
+            for (row in jdCreds) {
+                val cookies = JdCredential.parse(row.token)
+                if (cookies.isEmpty()) continue
+                val base = JdAuth.from(cookies)
+                val auth = base.copy(uid = row.uid, label = base.label.ifEmpty { row.label })
+                val out = runCatching { JdFetcher.fetch(auth) }.getOrNull() ?: continue
+                if (out.ok) jdOk++
+                if (out.parcels.isNotEmpty()) jdWritten += db.upsertParcels(out.parcels)
+            }
+            refreshed += jdOk
+            summary.append(" jd=").append(jdCreds.size).append("acct/").append(jdWritten).append("written")
+        }
+
+        // 抖音商城: H5 cookie snapshot per saved account.
+        val dyCreds = db.credentials(Apps.DOUYIN).filter { shouldRefresh(Apps.DOUYIN, it.uid) }
+        if (dyCreds.isNotEmpty()) {
+            var dyWritten = 0
+            var dyOk = 0
+            for (row in dyCreds) {
+                val cookies = DouyinCredential.parse(row.token)
+                if (cookies.isEmpty()) continue
+                val auth = DouyinAuth.from(cookies, row.uid, row.label)
+                val out = runCatching { DouyinFetcher.fetch(auth) }.getOrNull() ?: continue
+                if (out.ok) dyOk++
+                if (out.parcels.isNotEmpty()) dyWritten += db.upsertParcels(out.parcels)
+            }
+            refreshed += dyOk
+            summary.append(" douyin=").append(dyCreds.size).append("acct/").append(dyWritten).append("written")
         }
 
         if (refreshed > 0 || pruned > 0) {

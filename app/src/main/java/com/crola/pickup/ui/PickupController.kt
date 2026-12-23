@@ -240,7 +240,10 @@ class PickupController(
                     codeTotal = withCode,
                     config = db.config(),
                     counts = accs.size to dedupedAll.size,
-                    credentials = db.credentials("pdd") + db.credentials("cainiao"),
+                    credentials = db.credentials(Apps.PDD) +
+                        db.credentials(Apps.CAINIAO) +
+                        db.credentials(Apps.JD) +
+                        db.credentials(Apps.DOUYIN),
                 )
             }
         }

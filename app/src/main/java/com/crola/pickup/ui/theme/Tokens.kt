@@ -49,6 +49,8 @@ data class PickupColors(
     val warn: Color,
     val pdd: Color,
     val cainiao: Color,
+    val jd: Color,
+    val douyin: Color,
     val scrim: Color,
     val isDark: Boolean,
 )
@@ -78,6 +80,8 @@ val LightColors = PickupColors(
     warn = Color(0xFF94661D),
     pdd = Color(0xFFC15A43),
     cainiao = Color(0xFF3A69C4),
+    jd = Color(0xFFD63230),
+    douyin = Color(0xFF0E8A9B),
     scrim = Color(0xFF08100D),
     isDark = false,
 )
@@ -107,6 +111,8 @@ val DarkColors = PickupColors(
     warn = Color(0xFFD4A65F),
     pdd = Color(0xFFE07962),
     cainiao = Color(0xFF7E9EE8),
+    jd = Color(0xFFF06A68),
+    douyin = Color(0xFF56D4E3),
     scrim = Color(0xFF000000),
     isDark = true,
 )
