@@ -48,9 +48,16 @@ object DouyinCredential {
         if (cookies.isEmpty()) return
         val manager = CookieManager.getInstance()
         for (url in DouyinCookies.COOKIE_URLS) {
+            val domainAttr = when {
+                url.contains(".douyin.com") -> "; Domain=.douyin.com; Path=/"
+                url.contains(".jinritemai.com") -> "; Domain=.jinritemai.com; Path=/"
+                url.contains(".ecombdapi.com") -> "; Domain=.ecombdapi.com; Path=/"
+                url.contains(".snssdk.com") -> "; Domain=.snssdk.com; Path=/"
+                else -> "; Path=/"
+            }
             for ((name, value) in cookies) {
                 try {
-                    manager.setCookie(url, "$name=$value")
+                    manager.setCookie(url, "$name=$value$domainAttr")
                 } catch (_: Throwable) {
                 }
             }

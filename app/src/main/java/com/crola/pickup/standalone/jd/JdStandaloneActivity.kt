@@ -4,6 +4,7 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.os.Bundle
 import android.util.Log
+import android.view.MotionEvent
 import android.webkit.CookieManager
 import android.webkit.JsResult
 import android.webkit.WebChromeClient
@@ -15,9 +16,7 @@ import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
-import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -26,15 +25,12 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.lazy.LazyRow
-import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -43,11 +39,11 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import com.crola.pickup.model.Apps
+import com.crola.pickup.service.AutoFetch
 import com.crola.pickup.standalone.h5.H5ResponseBridge
 import com.crola.pickup.store.CredentialRow
 import com.crola.pickup.store.IngestHandler
@@ -68,6 +64,7 @@ import com.crola.pickup.ui.theme.Space
 import com.crola.pickup.ui.theme.Tokens
 import com.crola.pickup.ui.theme.Type
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.text.SimpleDateFormat
@@ -75,12 +72,11 @@ import java.util.Date
 import java.util.Locale
 
 /**
- * 「内置直取 · 京东快递」多账号 H5 入口（Compose，与菜鸟/拼多多统一风格）。
+ * 「内置直取 · 京东快递」多账号 H5 登录与后台自动同步入口（Compose，与菜鸟/拼多多/抖音统一风格）。
  *
- * 双通道采集：
- *  1. H5 登录完成后自动保存京东 Cookie 快照（pt_key + pt_pin），支持多账号切换与后台同步；
- *  2. 内置 WebView 挂载只读 XHR/fetch 响应镜像，浏览「京东快递查件 / 京东物流 / 京东订单」时
- *     自动实时解析运单号、取件码、驿站与物流状态并入库。
+ *  - 使用京东官方生产登录页 `plogin.m.jd.com`（appid=158），杜绝预发查件页 401 无限刷新循环；
+ *  - 登录成功后 1 秒内自动检测 `pt_key` + `pt_pin` 并持久化凭证、收起登录框，随后自动通过
+ *    京东快递生产网关在后台拉取快递物流与取件码，无需手动抓取或停留网页。
  */
 class JdStandaloneActivity : ComponentActivity() {
 
@@ -96,24 +92,14 @@ class JdStandaloneActivity : ComponentActivity() {
     }
 }
 
-private const val JD_LOGIN_URL = "https://plogin.m.jd.com/login/login?returnurl=https%3A%2F%2Fjfe.jd.com%2Fexpress%2F"
-private const val JD_EXPRESS_URL = "https://jfe.jd.com/express/"
-private const val JD_JDL_CHECK_URL = "https://m.jdl.com/check-express"
-private const val JD_ORDER_URL = "https://wqs.jd.com/order/orderlist_merge.shtml"
+private const val JD_LOGIN_URL =
+    "https://plogin.m.jd.com/login/login?appid=158&returnurl=https%3A%2F%2Fm.jdl.com%2Fcheck-express"
+private const val JD_CHECK_URL = "https://m.jdl.com/check-express"
 private const val JD_LOG_TAG = "JdStandalone"
 private const val JD_MOBILE_UA =
     "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36"
 
-private data class JdQuickPage(val label: String, val url: String)
-
-private val JD_PAGES = listOf(
-    JdQuickPage("京东登录", JD_LOGIN_URL),
-    JdQuickPage("京东快递", JD_EXPRESS_URL),
-    JdQuickPage("物流查单", JD_JDL_CHECK_URL),
-    JdQuickPage("京东订单", JD_ORDER_URL),
-)
-
-@SuppressLint("SetJavaScriptEnabled")
+@SuppressLint("SetJavaScriptEnabled", "ClickableViewAccessibility")
 @Composable
 private fun JdStandaloneScreen(app: Context, onBack: () -> Unit) {
     val c = Tokens.colors
@@ -123,19 +109,18 @@ private fun JdStandaloneScreen(app: Context, onBack: () -> Unit) {
 
     var accounts by remember { mutableStateOf<List<CredentialRow>>(emptyList()) }
     var loggedIn by remember { mutableStateOf(false) }
+    var showLoginWeb by remember { mutableStateOf(false) }
     var authLabel by remember { mutableStateOf("") }
     var currentUid by remember { mutableStateOf("") }
     var cookieSummary by remember { mutableStateOf("") }
-    var activePage by remember { mutableStateOf(JD_PAGES[0].url) }
-    var liveCaptured by remember { mutableIntStateOf(0) }
     var resultText by remember {
-        mutableStateOf("登录后自动保存京东账号凭证；打开「京东快递 / 京东订单」页面或点击下方按钮即可同步包裹与取件码。")
+        mutableStateOf("完成京东 H5 登录后自动保存凭证并在后台自动同步快递物流与取件码；支持多账号切换与定期自动刷新。")
     }
     var resultTone by remember { mutableStateOf(Tone.NEUTRAL) }
     var busy by remember { mutableStateOf(false) }
     var refreshingAll by remember { mutableStateOf(false) }
     var pendingDelete by remember { mutableStateOf<CredentialRow?>(null) }
-    val lastSavedUid = remember { arrayOfNulls<String>(1) }
+    val lastSyncedUid = remember { arrayOfNulls<String>(1) }
 
     fun reloadAccounts() {
         scope.launch {
@@ -145,50 +130,90 @@ private fun JdStandaloneScreen(app: Context, onBack: () -> Unit) {
         }
     }
 
-    fun saveSessionIfNeeded(auth: JdAuth) {
-        if (!auth.hasLogin) return
-        if (lastSavedUid[0] == auth.uid && accounts.any { it.uid == auth.uid }) return
-        val snapshot = JdCredential.snapshot(auth.cookies)
-        val now = System.currentTimeMillis()
+    /** Persists JD cookie snapshot and immediately runs background JD Express API sync. */
+    fun syncAccountNow(auth: JdAuth, triggerReason: String) {
+        if (!auth.hasLogin || busy) return
+        busy = true
+        resultText = "$triggerReason：正在后台同步京东快递与取件码…"
+        resultTone = Tone.NEUTRAL
         scope.launch {
-            withContext(Dispatchers.IO) {
+            val (outcome, written) = withContext(Dispatchers.IO) {
+                JdCredential.apply(auth.cookies)
+                val db = PickupDb.get(app)
+                val now = System.currentTimeMillis()
                 runCatching {
-                    val db = PickupDb.get(app)
-                    db.upsertCredential(Apps.JD, auth.uid, snapshot, JdCredential.KIND_JD_COOKIE, now)
+                    db.upsertCredential(Apps.JD, auth.uid, JdCredential.snapshot(auth.cookies), JdCredential.KIND_JD_COOKIE, now)
                     db.upsertAccount(Apps.JD, auth.uid, auth.label, "", now)
-                    IngestHandler.notifyDataChanged(app)
-                    lastSavedUid[0] = auth.uid
-                    Log.i(JD_LOG_TAG, "jd credential saved uidTail=${auth.uid.takeLast(4)} cookies=${auth.cookies.size}")
+                    lastSyncedUid[0] = auth.uid
+                }
+                val out = runCatching { JdFetcher.fetch(auth) }.getOrNull()
+                var count = 0
+                if (out != null && out.parcels.isNotEmpty()) {
+                    count = runCatching { db.upsertParcels(out.parcels) }.getOrDefault(0)
+                }
+                IngestHandler.notifyDataChanged(app)
+                AutoFetch.onCredentialCaptured(app)
+                out to count
+            }
+            busy = false
+            if (outcome == null) {
+                resultText = "同步异常，请稍后点击「立即同步」重试。"
+                resultTone = Tone.DANGER
+            } else {
+                loggedIn = outcome.auth.hasLogin
+                authLabel = outcome.auth.label
+                currentUid = outcome.auth.uid
+                if (outcome.auth.hasLogin && !outcome.needsWebSync) {
+                    showLoginWeb = false
+                    web.stopLoading()
+                }
+                resultText = buildString {
+                    append("账号：").append(outcome.auth.label).append("\n")
+                    append(outcome.message)
+                    if (written > 0) append("\n已写入本地数据库：").append(written).append(" 条")
+                }
+                resultTone = if (outcome.ok) Tone.SUCCESS else Tone.DANGER
+                if (written > 0) {
+                    Toast.makeText(context, "已自动同步 $written 条京东包裹", Toast.LENGTH_SHORT).show()
                 }
             }
             reloadAccounts()
         }
     }
 
-    fun refreshSessionStatus(persist: Boolean) {
+    fun refreshSessionStatus(autoSyncIfNew: Boolean) {
         val cookies = JdCookies.collect()
         val auth = JdAuth.from(cookies)
         loggedIn = auth.hasLogin
         authLabel = if (auth.hasLogin) auth.label else ""
         currentUid = if (auth.hasLogin) auth.uid else ""
         cookieSummary = JdCookies.summary(cookies)
-        if (persist) saveSessionIfNeeded(auth)
+        if (autoSyncIfNew && auth.hasLogin && lastSyncedUid[0] != auth.uid) {
+            lastSyncedUid[0] = auth.uid
+            showLoginWeb = false
+            web.stopLoading()
+            syncAccountNow(auth, "已检测到京东登录态")
+        }
         reloadAccounts()
     }
 
-    fun navigateTo(url: String) {
-        activePage = url
+    fun openLoginPage(url: String = JD_LOGIN_URL) {
+        showLoginWeb = true
+        web.stopLoading()
         web.loadUrl(url)
     }
 
     fun clearLogin() {
         JdCredential.clear {
             scope.launch {
-                lastSavedUid[0] = null
-                navigateTo(JD_LOGIN_URL)
-                resultText = "已清除 WebView 登录态（已保存的京东账号快照不受影响）。"
+                lastSyncedUid[0] = null
+                loggedIn = false
+                authLabel = ""
+                currentUid = ""
+                openLoginPage(JD_LOGIN_URL)
+                resultText = "已清除当前 WebView 登录态（已保存的京东账号快照不受影响）。"
                 resultTone = Tone.NEUTRAL
-                refreshSessionStatus(persist = false)
+                refreshSessionStatus(autoSyncIfNew = false)
             }
         }
     }
@@ -196,11 +221,14 @@ private fun JdStandaloneScreen(app: Context, onBack: () -> Unit) {
     fun switchToNewLogin() {
         JdCredential.clear {
             scope.launch {
-                lastSavedUid[0] = null
-                navigateTo(JD_LOGIN_URL)
-                resultText = "已清空当前登录态，请登录另一个京东账号；登录成功会自动保存。"
+                lastSyncedUid[0] = null
+                loggedIn = false
+                authLabel = ""
+                currentUid = ""
+                openLoginPage(JD_LOGIN_URL)
+                resultText = "已清空当前登录态，请在上方登录另一个京东账号；登录成功后自动保存并同步。"
                 resultTone = Tone.NEUTRAL
-                refreshSessionStatus(persist = false)
+                refreshSessionStatus(autoSyncIfNew = false)
             }
         }
     }
@@ -212,13 +240,17 @@ private fun JdStandaloneScreen(app: Context, onBack: () -> Unit) {
             resultTone = Tone.DANGER
             return
         }
-        lastSavedUid[0] = row.uid
+        lastSyncedUid[0] = row.uid
+        currentUid = row.uid
+        authLabel = row.label.ifEmpty { row.uid }
+        showLoginWeb = false
+        web.stopLoading()
         JdCredential.replaceAll(cookies) {
             scope.launch {
-                navigateTo(JD_EXPRESS_URL)
-                resultText = "已切换到 ${row.label.ifEmpty { row.uid }}（${cookies.size} 个 cookie），正在打开京东快递页同步…"
-                resultTone = Tone.SUCCESS
-                refreshSessionStatus(persist = false)
+                val base = JdAuth.from(cookies)
+                val auth = base.copy(uid = row.uid, label = base.label.ifEmpty { row.label })
+                refreshSessionStatus(autoSyncIfNew = false)
+                syncAccountNow(auth, "已切换到 ${auth.label}")
             }
         }
     }
@@ -234,7 +266,7 @@ private fun JdStandaloneScreen(app: Context, onBack: () -> Unit) {
                     null
                 }.exceptionOrNull()?.let { it.message ?: it.javaClass.simpleName }
             }
-            if (lastSavedUid[0] == row.uid) lastSavedUid[0] = null
+            if (lastSyncedUid[0] == row.uid) lastSyncedUid[0] = null
             if (err != null) {
                 resultText = "删除失败：$err"
                 resultTone = Tone.DANGER
@@ -242,56 +274,6 @@ private fun JdStandaloneScreen(app: Context, onBack: () -> Unit) {
                 resultText = "已删除京东账号 ${row.label.ifEmpty { row.uid }}。"
                 resultTone = Tone.SUCCESS
             }
-            reloadAccounts()
-        }
-    }
-
-    fun startFetch() {
-        if (busy) return
-        busy = true
-        val auth = JdAuth.from(JdCookies.collect())
-        refreshSessionStatus(persist = true)
-        resultText = "正在同步京东快递与订单物流…"
-        resultTone = Tone.NEUTRAL
-        scope.launch {
-            val (outcome, written) = withContext(Dispatchers.IO) {
-                if (auth.hasLogin) {
-                    runCatching {
-                        val db = PickupDb.get(app)
-                        val now = System.currentTimeMillis()
-                        db.upsertCredential(Apps.JD, auth.uid, JdCredential.snapshot(auth.cookies), JdCredential.KIND_JD_COOKIE, now)
-                        db.upsertAccount(Apps.JD, auth.uid, auth.label, "", now)
-                        lastSavedUid[0] = auth.uid
-                    }
-                }
-                val out = runCatching { JdFetcher.fetch(auth) }.getOrNull()
-                var count = 0
-                if (out != null && out.parcels.isNotEmpty()) {
-                    count = runCatching {
-                        val db = PickupDb.get(app)
-                        val n = db.upsertParcels(out.parcels)
-                        IngestHandler.notifyDataChanged(app)
-                        n
-                    }.getOrDefault(0)
-                }
-                out to count
-            }
-            busy = false
-            if (outcome == null) {
-                resultText = "同步异常，请在下方页面切换至「京东快递」或「京东订单」浏览以实时捕获。"
-                resultTone = Tone.DANGER
-            } else {
-                resultText = buildString {
-                    append("账号：").append(outcome.auth.label).append("\n")
-                    append(outcome.message).append("\n")
-                    append("本次直连写入：").append(written).append(" 条 · 页面实时捕获：").append(liveCaptured).append(" 条")
-                }
-                resultTone = if (outcome.ok || liveCaptured > 0) Tone.SUCCESS else Tone.INFO
-                if (outcome.auth.hasLogin && outcome.needsWebSync && activePage == JD_LOGIN_URL) {
-                    navigateTo(JD_ORDER_URL)
-                }
-            }
-            Toast.makeText(context, if (written > 0) "已同步 $written 条京东包裹" else "已刷新（页面浏览自动捕获）", Toast.LENGTH_SHORT).show()
             reloadAccounts()
         }
     }
@@ -305,7 +287,7 @@ private fun JdStandaloneScreen(app: Context, onBack: () -> Unit) {
             return
         }
         refreshingAll = true
-        resultText = "正在刷新 ${rows.size} 个京东账号…"
+        resultText = "正在后台刷新 ${rows.size} 个京东账号…"
         resultTone = Tone.NEUTRAL
         scope.launch {
             val (lines, totalWritten) = withContext(Dispatchers.IO) {
@@ -333,7 +315,7 @@ private fun JdStandaloneScreen(app: Context, onBack: () -> Unit) {
             }
             refreshingAll = false
             resultText = buildString {
-                append("刷新完成（${rows.size} 个账号）：\n")
+                append("后台刷新完成（${rows.size} 个账号）：\n")
                 lines.forEach { append("· ").append(it).append("\n") }
                 append("共写入 $totalWritten 条。")
             }
@@ -346,11 +328,23 @@ private fun JdStandaloneScreen(app: Context, onBack: () -> Unit) {
         val cm = CookieManager.getInstance()
         cm.setAcceptCookie(true)
         cm.setAcceptThirdPartyCookies(web, true)
+        web.setOnTouchListener { v, event ->
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN, MotionEvent.ACTION_MOVE, MotionEvent.ACTION_POINTER_DOWN ->
+                    v.parent?.requestDisallowInterceptTouchEvent(true)
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL ->
+                    v.parent?.requestDisallowInterceptTouchEvent(false)
+            }
+            false
+        }
         web.settings.apply {
             javaScriptEnabled = true
             domStorageEnabled = true
             loadWithOverviewMode = true
             useWideViewPort = true
+            setSupportZoom(true)
+            builtInZoomControls = true
+            displayZoomControls = false
             javaScriptCanOpenWindowsAutomatically = true
             setSupportMultipleWindows(false)
             allowContentAccess = true
@@ -358,56 +352,18 @@ private fun JdStandaloneScreen(app: Context, onBack: () -> Unit) {
             cacheMode = WebSettings.LOAD_DEFAULT
             userAgentString = JD_MOBILE_UA
         }
-        fun persistCapturedParcels(parcels: List<com.crola.pickup.model.Parcel>, sourceLabel: String) {
-            if (parcels.isEmpty()) return
-            scope.launch(Dispatchers.IO) {
-                val cookies = JdCookies.collect()
-                val auth = JdAuth.from(cookies)
-                val uid = auth.uid.takeIf { it.isNotEmpty() && it != "jd_web" }
-                    ?: accounts.firstOrNull()?.uid
-                    ?: return@launch
-                val label = auth.label.ifEmpty { uid }
-                val db = PickupDb.get(app)
-                val now = System.currentTimeMillis()
-                if (auth.hasLogin) {
-                    db.upsertCredential(Apps.JD, uid, JdCredential.snapshot(auth.cookies), JdCredential.KIND_JD_COOKIE, now)
-                    db.upsertAccount(Apps.JD, uid, label, "", now)
-                }
-                val written = db.upsertParcels(parcels)
-                if (written > 0) {
-                    IngestHandler.notifyDataChanged(app)
-                    withContext(Dispatchers.Main) {
-                        liveCaptured += written
-                        resultText = "已从当前京东页面（$sourceLabel）捕获 $written 条包裹/取件码（累计 $liveCaptured 条）"
-                        resultTone = Tone.SUCCESS
-                    }
-                }
-            }
-        }
         H5ResponseBridge.attach(
             web = web,
             onJsonResponse = { _, body ->
                 scope.launch(Dispatchers.IO) {
                     val cookies = JdCookies.collect()
                     val auth = JdAuth.from(cookies)
-                    val uid = auth.uid.takeIf { it.isNotEmpty() && it != "jd_web" }
-                        ?: accounts.firstOrNull()?.uid
-                        ?: return@launch
-                    val label = auth.label.ifEmpty { uid }
-                    val parcels = JdParcelParser.parseJson(body, uid, label)
-                    persistCapturedParcels(parcels, "接口")
-                }
-            },
-            onDomText = { _, text ->
-                scope.launch(Dispatchers.IO) {
-                    val cookies = JdCookies.collect()
-                    val auth = JdAuth.from(cookies)
-                    val uid = auth.uid.takeIf { it.isNotEmpty() && it != "jd_web" }
-                        ?: accounts.firstOrNull()?.uid
-                        ?: return@launch
-                    val label = auth.label.ifEmpty { uid }
-                    val parcels = H5ResponseBridge.parseDomToParcels(Apps.JD, uid, label, text)
-                    persistCapturedParcels(parcels, "页面识码")
+                    if (!auth.hasLogin) return@launch
+                    val parcels = JdParcelParser.parseJson(body, auth.uid, auth.label)
+                    if (parcels.isNotEmpty()) {
+                        val written = PickupDb.get(app).upsertParcels(parcels)
+                        if (written > 0) IngestHandler.notifyDataChanged(app)
+                    }
                 }
             },
         )
@@ -430,6 +386,13 @@ private fun JdStandaloneScreen(app: Context, onBack: () -> Unit) {
                     Log.d(JD_LOG_TAG, "blocked non-http scheme: ${url.take(60)}")
                     return true
                 }
+                // Guard against login <-> returnurl redirect loops once pt_key is already present.
+                if (url.contains("plogin.m.jd.com") && JdAuth.from(JdCookies.collect()).hasLogin) {
+                    Log.i(JD_LOG_TAG, "stopped plogin redirect loop (already logged in)")
+                    view?.stopLoading()
+                    view?.post { refreshSessionStatus(autoSyncIfNew = true) }
+                    return true
+                }
                 return false
             }
 
@@ -437,11 +400,7 @@ private fun JdStandaloneScreen(app: Context, onBack: () -> Unit) {
                 super.onPageFinished(view, url)
                 cm.flush()
                 H5ResponseBridge.inject(view)
-                refreshSessionStatus(persist = true)
-                // Also run a delayed DOM parcel/pickup-code scan once the H5 page settles.
-                if (url != null && !url.contains("plogin.m.jd.com")) {
-                    view?.postDelayed({ H5ResponseBridge.requestDomSnapshot(view) }, 2200L)
-                }
+                refreshSessionStatus(autoSyncIfNew = true)
             }
         }
         onDispose {
@@ -452,21 +411,44 @@ private fun JdStandaloneScreen(app: Context, onBack: () -> Unit) {
         }
     }
 
+    // Poll cookies every 1s while not yet logged in so AJAX/SPA JD logins save & auto-sync immediately.
+    LaunchedEffect(loggedIn) {
+        if (!loggedIn) {
+            while (!loggedIn) {
+                delay(1000L)
+                val cookies = JdCookies.collect()
+                if (JdAuth.from(cookies).hasLogin) {
+                    refreshSessionStatus(autoSyncIfNew = true)
+                    break
+                }
+            }
+        }
+    }
+
     LaunchedEffect(web) {
         val savedRows = withContext(Dispatchers.IO) {
             runCatching { PickupDb.get(app).credentials(Apps.JD) }.getOrDefault(emptyList())
         }
         accounts = savedRows
         if (savedRows.isNotEmpty()) {
-            val firstCookies = JdCredential.parse(savedRows.first().token)
+            val first = savedRows.first()
+            currentUid = first.uid
+            authLabel = first.label.ifEmpty { first.uid }
+            lastSyncedUid[0] = first.uid
+            showLoginWeb = false
+            val firstCookies = JdCredential.parse(first.token)
             if (firstCookies.isNotEmpty()) {
                 JdCredential.apply(firstCookies)
             }
-            navigateTo(JD_EXPRESS_URL)
+            refreshSessionStatus(autoSyncIfNew = false)
+            // Automatically run a background sync once upon entering when already logged in.
+            val base = JdAuth.from(firstCookies)
+            val auth = base.copy(uid = first.uid, label = base.label.ifEmpty { first.label })
+            if (auth.hasLogin) syncAccountNow(auth, "已连接京东账号")
         } else {
-            navigateTo(JD_LOGIN_URL)
+            openLoginPage(JD_LOGIN_URL)
+            refreshSessionStatus(autoSyncIfNew = false)
         }
-        refreshSessionStatus(persist = false)
     }
 
     StandalonePage(
@@ -480,7 +462,7 @@ private fun JdStandaloneScreen(app: Context, onBack: () -> Unit) {
         item(key = "session") {
             StandaloneCard(modifier = Modifier.padding(top = 4.dp), title = "登录态") {
                 Notice(
-                    text = if (loggedIn) "已检测到京东登录态：$authLabel" else "尚未检测到京东登录态（请在下方完成 H5 登录）",
+                    text = if (loggedIn) "已检测到京东登录态：$authLabel（后台自动同步已开启）" else "尚未检测到京东登录态（请在下方完成 H5 登录）",
                     tone = if (loggedIn) Tone.SUCCESS else Tone.NEUTRAL,
                 )
                 Spacer(Modifier.height(10.dp))
@@ -493,57 +475,59 @@ private fun JdStandaloneScreen(app: Context, onBack: () -> Unit) {
         }
 
         item(key = "web") {
-            StandaloneCard(
-                modifier = Modifier.padding(top = 12.dp),
-                title = "京东 H5 登录与查件",
-                trailing = {
-                    RowAction(
-                        label = "抓取当前页",
-                        color = c.accent,
-                        onClick = {
-                            H5ResponseBridge.inject(web)
-                            H5ResponseBridge.requestDomSnapshot(web)
-                            Toast.makeText(context, "正在提取当前页面包裹与取件码…", Toast.LENGTH_SHORT).show()
-                        },
-                    )
-                },
-            ) {
-                LazyRow(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    items(JD_PAGES, key = { it.url }) { page ->
-                        val selected = activePage == page.url
-                        val shape = RoundedCornerShape(Radius.full)
-                        Text(
-                            text = page.label,
-                            style = Type.caption.copy(fontWeight = FontWeight.SemiBold),
-                            color = if (selected) c.paper else c.inkSoft,
-                            modifier = Modifier
-                                .clip(shape)
-                                .background(if (selected) c.ink else c.surfaceAlt)
-                                .border(1.dp, if (selected) c.ink else c.hairline, shape)
-                                .clickable { navigateTo(page.url) }
-                                .padding(horizontal = 12.dp, vertical = 6.dp),
+            if (!loggedIn || showLoginWeb) {
+                StandaloneCard(
+                    modifier = Modifier.padding(top = 12.dp),
+                    title = "京东账号登录",
+                    trailing = {
+                        RowAction(
+                            label = if (loggedIn) "收起网页" else "刷新页面",
+                            color = c.inkSoft,
+                            onClick = {
+                                if (loggedIn) {
+                                    showLoginWeb = false
+                                    web.stopLoading()
+                                } else {
+                                    openLoginPage(JD_LOGIN_URL)
+                                }
+                            },
                         )
-                    }
+                    },
+                ) {
+                    val webShape = RoundedCornerShape(Radius.plate)
+                    AndroidView(
+                        factory = { web },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(460.dp)
+                            .clip(webShape)
+                            .border(1.dp, c.hairline, webShape),
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        text = "登录成功后自动保存凭证并收起网页，系统将在后台自动同步京东快递物流与取件码。",
+                        style = Type.caption,
+                        color = c.inkFaint,
+                    )
                 }
-                Spacer(Modifier.height(10.dp))
-                val webShape = RoundedCornerShape(Radius.plate)
-                AndroidView(
-                    factory = { web },
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(420.dp)
-                        .clip(webShape)
-                        .border(1.dp, c.hairline, webShape),
-                )
-                Spacer(Modifier.height(8.dp))
-                Text(
-                    text = "登录成功后自动保存凭证；切换到「京东快递 / 京东订单」浏览包裹时会自动捕获运单号与取件码。",
-                    style = Type.caption,
-                    color = c.inkFaint,
-                )
+            } else {
+                StandaloneCard(
+                    modifier = Modifier.padding(top = 12.dp),
+                    title = "后台自动同步",
+                    trailing = {
+                        RowAction(
+                            label = "打开查件页",
+                            color = c.inkSoft,
+                            onClick = { openLoginPage(JD_CHECK_URL) },
+                        )
+                    },
+                ) {
+                    Text(
+                        text = "已使用「$authLabel」的登录态开启后台自动同步，系统会在后台及下拉刷新时自动获取最新京东快递与取件码，无需停留网页手动抓取。",
+                        style = Type.meta,
+                        color = c.inkSoft,
+                    )
+                }
             }
         }
 
@@ -554,7 +538,7 @@ private fun JdStandaloneScreen(app: Context, onBack: () -> Unit) {
             StandaloneCard {
                 if (accounts.isEmpty()) {
                     Text(
-                        text = "暂无已保存账号。完成上方 H5 登录后自动保存。",
+                        text = "暂无已保存账号。完成上方 H5 登录后自动保存并启用后台同步。",
                         style = Type.meta,
                         color = c.inkFaint,
                     )
@@ -600,8 +584,16 @@ private fun JdStandaloneScreen(app: Context, onBack: () -> Unit) {
                     )
                 }
                 ActionButton(
-                    label = if (busy) "正在同步…" else "我已登录，同步京东包裹",
-                    onClick = { startFetch() },
+                    label = if (busy) "正在后台同步…" else "立即同步京东快递",
+                    onClick = {
+                        val auth = JdAuth.from(JdCookies.collect())
+                        if (auth.hasLogin) {
+                            syncAccountNow(auth, "手动触发")
+                        } else {
+                            resultText = "尚未检测到登录态，请先在上方完成京东登录。"
+                            resultTone = Tone.DANGER
+                        }
+                    },
                     enabled = !busy,
                     modifier = Modifier.fillMaxWidth(),
                 )

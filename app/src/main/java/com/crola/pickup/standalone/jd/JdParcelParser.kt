@@ -23,8 +23,8 @@ object JdParcelParser {
         "trackingNumber", "trackingNo", "deliveryId", "billCode", "waybill_code",
     )
     private val PICKUP_KEYS = listOf(
-        "pickupCode", "pickCode", "takeCode", "selfPickCode", "verifyCode",
-        "cabinetCode", "pickup_code", "pick_code", "take_code", "authCode",
+        "receiveCode", "pickupCode", "pickCode", "takeCode", "selfPickCode", "verifyCode",
+        "signVerifyCode", "cabinetCode", "pickup_code", "pick_code", "take_code", "authCode",
     )
     private val STATION_KEYS = listOf(
         "stationName", "pickupStationName", "siteName", "cabinetName",
@@ -113,7 +113,8 @@ object JdParcelParser {
 
     private val FOLDED_CHILD_KEYS = setOf(
         "wlInfo", "logisticsInfo", "expressInfo", "waybillInfo",
-        "traceList", "traces", "waybillTraceList", "opeList",
+        "cusBaseInfo", "orderBaseInfo", "extendProps",
+        "traceList", "traces", "waybillTraceList", "opeList", "routeList", "traceInfos",
     )
 
     private fun walk(
@@ -153,24 +154,41 @@ object JdParcelParser {
         var traceTime = firstTimeMs(obj)
         var remarkText = obj.optString("opeRemark").ifEmpty { obj.optString("remark") }.trim()
 
-        // Inspect nested logistics / trace blocks common in JD orderList & waybill APIs.
-        val wlObj = obj.optJSONObject("wlInfo")
-            ?: obj.optJSONObject("logisticsInfo")
-            ?: obj.optJSONObject("expressInfo")
-            ?: obj.optJSONObject("waybillInfo")
-        if (wlObj != null) {
+        // Inspect nested logistics / trace blocks common in JD orderList & LOP searchOrder APIs.
+        val nestedBlocks = listOfNotNull(
+            obj.optJSONObject("wlInfo"),
+            obj.optJSONObject("logisticsInfo"),
+            obj.optJSONObject("expressInfo"),
+            obj.optJSONObject("waybillInfo"),
+            obj.optJSONObject("cusBaseInfo"),
+            obj.optJSONObject("orderBaseInfo"),
+            obj.optJSONObject("extendProps"),
+        )
+        for (wlObj in nestedBlocks) {
             if (pickup.isEmpty()) pickup = cleanPickup(firstStr(wlObj, PICKUP_KEYS))
             if (station.isEmpty()) station = firstStr(wlObj, STATION_KEYS).take(80)
             if (status.isEmpty()) status = firstStr(wlObj, STATUS_KEYS).take(40)
             if (carrier.isEmpty()) carrier = firstStr(wlObj, CARRIER_KEYS).take(40)
-            if (remarkText.isEmpty()) remarkText = wlObj.optString("opeRemark").ifEmpty { wlObj.optString("content") }.trim()
+            if (remarkText.isEmpty()) {
+                remarkText = wlObj.optString("opeRemark")
+                    .ifEmpty { wlObj.optString("waitSelfMessage") }
+                    .ifEmpty { wlObj.optString("content") }
+                    .trim()
+            }
             if (traceTime <= 0L) traceTime = firstTimeMs(wlObj)
+            val subExt = wlObj.optJSONObject("extendProps")
+            if (subExt != null) {
+                if (pickup.isEmpty()) pickup = cleanPickup(firstStr(subExt, PICKUP_KEYS))
+                if (remarkText.isEmpty()) remarkText = subExt.optString("waitSelfMessage").trim()
+            }
         }
 
         val traceArr = obj.optJSONArray("traceList")
             ?: obj.optJSONArray("traces")
             ?: obj.optJSONArray("waybillTraceList")
             ?: obj.optJSONArray("opeList")
+            ?: obj.optJSONArray("routeList")
+            ?: obj.optJSONArray("traceInfos")
         val latestTrace = traceArr?.optJSONObject(0)
         if (latestTrace != null) {
             val trRemark = latestTrace.optString("opeRemark")

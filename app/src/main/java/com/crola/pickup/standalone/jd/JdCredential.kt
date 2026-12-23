@@ -48,9 +48,14 @@ object JdCredential {
         if (cookies.isEmpty()) return
         val manager = CookieManager.getInstance()
         for (url in JdCookies.COOKIE_URLS) {
+            val domainAttr = when {
+                url.contains(".jdl.com") -> "; Domain=.jdl.com; Path=/"
+                url.contains(".jd.com") -> "; Domain=.jd.com; Path=/"
+                else -> "; Path=/"
+            }
             for ((name, value) in cookies) {
                 try {
-                    manager.setCookie(url, "$name=$value")
+                    manager.setCookie(url, "$name=$value$domainAttr")
                 } catch (_: Throwable) {
                 }
             }

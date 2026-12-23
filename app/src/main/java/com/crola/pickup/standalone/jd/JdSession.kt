@@ -53,11 +53,11 @@ object JdCookies {
     private val SESSION_KEYS = listOf("pt_key", "pt_pin", "pwdt_id", "wq_skey", "wq_uin", "sid", "guid")
 
     val COOKIE_URLS = listOf(
+        "https://lop-proxy.jd.com/",
+        "https://proxy.jdl.com/",
         "https://api.m.jd.com/",
         "https://wqs.jd.com/",
         "https://m.jd.com/",
-        "https://jfe.jd.com/",
-        "https://kd.jd.com/",
         "https://m.jdl.com/",
         "https://plogin.m.jd.com/",
         "https://trade.m.jd.com/",

@@ -83,9 +83,11 @@ object DouyinParcelParser {
     }
 
     private fun collectOrderIds(obj: JSONObject, out: MutableSet<String>, depth: Int) {
-        if (depth > 8 || out.size >= 25) return
+        if (depth > 12 || out.size >= 25) return
         val oid = obj.optString("order_id")
             .ifEmpty { obj.optString("shop_order_id") }
+            .ifEmpty { obj.optString("main_order_id") }
+            .ifEmpty { obj.optString("biz_order_id") }
             .ifEmpty { obj.optString("orderId") }
             .trim()
         if (oid.length in 10..32 && oid.all { it.isDigit() }) {
@@ -100,6 +102,15 @@ object DouyinParcelParser {
             when (val v = obj.opt(k)) {
                 is JSONObject -> collectOrderIds(v, out, depth + 1)
                 is JSONArray -> collectOrderIdsArray(v, out, depth + 1)
+                is String -> {
+                    val s = v.trim()
+                    if (s.length in 16..60_000 && (s.startsWith("{") || s.startsWith("[")) && s.contains("order_id")) {
+                        runCatching {
+                            if (s.startsWith("{")) collectOrderIds(JSONObject(s), out, depth + 1)
+                            else collectOrderIdsArray(JSONArray(s), out, depth + 1)
+                        }
+                    }
+                }
             }
         }
     }
@@ -173,7 +184,7 @@ object DouyinParcelParser {
         out: MutableMap<String, Parcel>,
         depth: Int,
     ) {
-        if (depth > 10) return
+        if (depth > 14) return
         val extracted = extractFromObject(obj, uid, label, now)
         if (extracted != null) {
             val prev = out[extracted.key]
@@ -188,6 +199,17 @@ object DouyinParcelParser {
             when (val v = obj.opt(k)) {
                 is JSONObject -> walk(v, uid, label, now, out, depth + 1)
                 is JSONArray -> walkArray(v, uid, label, now, out, depth + 1)
+                is String -> {
+                    val s = v.trim()
+                    if (s.length in 24..60_000 && (s.startsWith("{") || s.startsWith("[")) &&
+                        (s.contains("tracking") || s.contains("track_no") || s.contains("logistics") || s.contains("pick_code") || s.contains("取件码"))
+                    ) {
+                        runCatching {
+                            if (s.startsWith("{")) walk(JSONObject(s), uid, label, now, out, depth + 1)
+                            else walkArray(JSONArray(s), uid, label, now, out, depth + 1)
+                        }
+                    }
+                }
             }
         }
     }

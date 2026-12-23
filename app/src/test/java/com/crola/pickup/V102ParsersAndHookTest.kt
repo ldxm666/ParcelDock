@@ -273,4 +273,63 @@ class V102ParsersAndHookTest {
         assertEquals("11-2-3045", dyParcels.first().pickupCode)
         assertEquals("YT0000000000099", dyParcels.first().trackingNo)
     }
+
+    @Test
+    fun douyinYataNestedJsonStringExtractsOrderIdAndParcel() {
+        val yataJson = """
+            {
+              "status_code": 0,
+              "yata_data": {
+                "data": {
+                  "order_card_1": {
+                    "fields": "{\"order_id\":\"690000000000000202\",\"order_status_desc\":\"已发货\",\"logistics_info\":{\"tracking_no\":\"ZT0000000000077\",\"company_name\":\"中通快递\",\"track_list\":[{\"context\":\"快件已到达演示驿站，取件码 9-3-2201\",\"time\":\"2026-12-23 11:20:00\"}]}}"
+                  }
+                }
+              }
+            }
+        """.trimIndent()
+        val ids = DouyinParcelParser.extractOrderIds(yataJson)
+        assertEquals(listOf("690000000000000202"), ids)
+        val parcels = DouyinParcelParser.parseJson(yataJson, "dy_demo", "抖音演示", now)
+        assertEquals(1, parcels.size)
+        assertEquals("ZT0000000000077", parcels.first().trackingNo)
+        assertEquals("9-3-2201", parcels.first().pickupCode)
+        assertEquals("中通快递", parcels.first().carrier)
+    }
+
+    @Test
+    fun jdLopSearchOrderExtractsReceiveCodeAndRoute() {
+        val lopJson = """
+            {
+              "receiveData": {
+                "total": 1,
+                "orderInfos": [
+                  {
+                    "waybillCode": "JDV000000000555",
+                    "waybillStatusName": "待取件",
+                    "cusBaseInfo": {
+                      "receiveCode": "8-5-4321",
+                      "stationName": "云帆花园京东服务站"
+                    },
+                    "routeList": [
+                      {
+                        "opeTitle": "已到达驿站",
+                        "opeRemark": "您的快件已存入云帆花园京东服务站，取件码 8-5-4321",
+                        "opeTime": "2026-12-23 11:30:00"
+                      }
+                    ]
+                  }
+                ]
+              }
+            }
+        """.trimIndent()
+        val parcels = JdParcelParser.parseJson(lopJson, "jd_demo", "jd_demo", now)
+        assertEquals(1, parcels.size)
+        val p = parcels.first()
+        assertEquals(Apps.JD, p.app)
+        assertEquals("JDV000000000555", p.trackingNo)
+        assertEquals("8-5-4321", p.pickupCode)
+        assertEquals("云帆花园京东服务站", p.stationName)
+        assertEquals("京东快递", p.carrier)
+    }
 }
