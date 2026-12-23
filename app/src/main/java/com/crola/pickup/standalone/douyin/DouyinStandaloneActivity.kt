@@ -213,8 +213,10 @@ private fun DouyinStandaloneScreen(app: Context, onBack: () -> Unit) {
                     val db = PickupDb.get(app)
                     val now = System.currentTimeMillis()
                     if (out.auth.hasLogin) {
-                        if (out.auth.uid != auth.uid && auth.uid.startsWith("dy_")) {
+                        if (out.auth.uid != auth.uid && auth.uid.isNotEmpty()) {
                             db.mergeAccount(Apps.DOUYIN, auth.uid, out.auth.uid)
+                            db.deleteCredential(Apps.DOUYIN, auth.uid)
+                            db.deleteAccount(Apps.DOUYIN, auth.uid)
                         }
                         db.upsertCredential(
                             Apps.DOUYIN,
@@ -520,8 +522,9 @@ private fun DouyinStandaloneScreen(app: Context, onBack: () -> Unit) {
             if (firstCookies.isNotEmpty()) {
                 DouyinCredential.apply(firstCookies)
             }
-            resultText = "已保存抖音账号（${authLabel}），后台将自动同步快递物流；如需换号请点击「切换账号」。"
             refreshSessionStatus(autoSyncIfNew = false)
+            val auth = DouyinAuth.from(firstCookies, first.uid, first.label)
+            if (auth.hasLogin) syncAccountNow(auth, "已连接抖音账号")
         } else {
             openLoginPage()
             refreshSessionStatus(autoSyncIfNew = false)

@@ -33,8 +33,40 @@ data class DouyinAuth(
                 uid.length >= 4 && uid != "dy_web" -> "抖音账号 ${uid.takeLast(4)}"
                 else -> "抖音商城"
             }
-            val header = cookies.entries.joinToString("; ") { "${it.key}=${it.value}" }
+            val header = buildSafeCookieHeader(cookies)
             return DouyinAuth(cookies, header, uid, label, hasLogin)
+        }
+
+        /**
+         * Builds an RFC/OkHttp-safe ASCII Cookie header so non-ASCII or control chars in any
+         * auxiliary web cookie can never cause `HttpURLConnection.setRequestProperty` to throw
+         * `IllegalArgumentException` and silently fail all API requests.
+         */
+        fun buildSafeCookieHeader(cookies: Map<String, String>): String {
+            val sb = StringBuilder()
+            for ((rawK, rawV) in cookies) {
+                val k = rawK.trim()
+                if (k.isEmpty() || !k.all { it in '\u0021'..'\u007e' && it != ';' && it != '=' }) continue
+                val v = rawV.trim()
+                if (v.isEmpty()) continue
+                val cleanV = if (v.all { it in '\u0020'..'\u007e' && it != ';' }) {
+                    v
+                } else {
+                    val enc = StringBuilder(v.length)
+                    for (b in v.toByteArray(Charsets.UTF_8)) {
+                        val u = b.toInt() and 0xFF
+                        if (u in 0x21..0x7E && u != ';'.code) {
+                            enc.append(u.toChar())
+                        } else {
+                            enc.append(String.format(Locale.ROOT, "%%%02X", u))
+                        }
+                    }
+                    enc.toString()
+                }
+                if (sb.isNotEmpty()) sb.append("; ")
+                sb.append(k).append('=').append(cleanV)
+            }
+            return sb.toString()
         }
 
         private fun sha1Short(s: String): String {

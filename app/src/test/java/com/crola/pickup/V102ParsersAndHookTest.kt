@@ -332,4 +332,20 @@ class V102ParsersAndHookTest {
         assertEquals("云帆花园京东服务站", p.stationName)
         assertEquals("京东快递", p.carrier)
     }
+
+    @Test
+    fun douyinCookieHeaderSanitizesNonAsciiValues() {
+        val header = com.crola.pickup.standalone.douyin.DouyinAuth.buildSafeCookieHeader(
+            linkedMapOf(
+                "sessionid" to "demo_sess_123",
+                "city_hint" to "成都",
+                "bad\nkey" to "drop_me",
+                "sid_tt" to "demo_sid_456",
+            )
+        )
+        assertTrue(header.all { it in '\u0020'..'\u007e' })
+        assertTrue(header.contains("sessionid=demo_sess_123"))
+        assertTrue(header.contains("sid_tt=demo_sid_456"))
+        assertTrue(!header.contains("bad"))
+    }
 }

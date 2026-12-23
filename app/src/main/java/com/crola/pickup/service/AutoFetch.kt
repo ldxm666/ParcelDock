@@ -190,6 +190,21 @@ object AutoFetch {
                 if (cookies.isEmpty()) continue
                 val auth = DouyinAuth.from(cookies, row.uid, row.label)
                 val out = runCatching { DouyinFetcher.fetch(auth) }.getOrNull() ?: continue
+                if (out.auth.hasLogin && out.auth.uid != row.uid && row.uid.isNotEmpty()) {
+                    runCatching {
+                        db.mergeAccount(Apps.DOUYIN, row.uid, out.auth.uid)
+                        db.upsertCredential(
+                            Apps.DOUYIN,
+                            out.auth.uid,
+                            DouyinCredential.snapshot(out.auth.cookies),
+                            DouyinCredential.KIND_DOUYIN_COOKIE,
+                            System.currentTimeMillis(),
+                        )
+                        db.upsertAccount(Apps.DOUYIN, out.auth.uid, out.auth.label, "", System.currentTimeMillis())
+                        db.deleteCredential(Apps.DOUYIN, row.uid)
+                        db.deleteAccount(Apps.DOUYIN, row.uid)
+                    }
+                }
                 if (out.ok) dyOk++
                 if (out.parcels.isNotEmpty()) dyWritten += db.upsertParcels(out.parcels)
             }

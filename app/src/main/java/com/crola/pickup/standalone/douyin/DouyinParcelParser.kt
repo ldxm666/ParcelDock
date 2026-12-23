@@ -202,7 +202,9 @@ object DouyinParcelParser {
                 is String -> {
                     val s = v.trim()
                     if (s.length in 24..60_000 && (s.startsWith("{") || s.startsWith("[")) &&
-                        (s.contains("tracking") || s.contains("track_no") || s.contains("logistics") || s.contains("pick_code") || s.contains("取件码"))
+                        (s.contains("tracking") || s.contains("track_no") || s.contains("logistics") ||
+                            s.contains("waybill") || s.contains("express") || s.contains("mail_no") ||
+                            s.contains("pick_code") || s.contains("pickup") || s.contains("取件码") || s.contains("提货码"))
                     ) {
                         runCatching {
                             if (s.startsWith("{")) walk(JSONObject(s), uid, label, now, out, depth + 1)

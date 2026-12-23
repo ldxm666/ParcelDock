@@ -32,7 +32,14 @@ data class JdAuth(
                 decodedPin.isNotEmpty() -> decodedPin
                 else -> "京东账号"
             }
-            val header = cookies.entries.joinToString("; ") { "${it.key}=${it.value}" }
+            val header = cookies.entries.mapNotNull { (rawK, rawV) ->
+                val k = rawK.trim()
+                val v = rawV.trim()
+                if (k.isEmpty() || v.isEmpty()) return@mapNotNull null
+                if (!k.all { it in '\u0021'..'\u007e' && it != ';' && it != '=' }) return@mapNotNull null
+                if (!v.all { it in '\u0020'..'\u007e' && it != ';' }) return@mapNotNull null
+                "$k=$v"
+            }.joinToString("; ")
             return JdAuth(cookies, header, uid, label, hasLogin)
         }
 
