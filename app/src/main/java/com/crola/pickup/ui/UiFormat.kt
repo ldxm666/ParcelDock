@@ -2,6 +2,7 @@ package com.crola.pickup.ui
 
 import androidx.compose.runtime.Immutable
 import com.crola.pickup.model.Apps
+import com.crola.pickup.core.ParcelFields
 import com.crola.pickup.model.Parcel
 import com.crola.pickup.store.AccountRow
 import com.crola.pickup.ui.theme.PickupColors
@@ -137,12 +138,6 @@ fun Parcel.appStatusLine(): String {
     return if (status.isNotEmpty()) "$base · $status" else base
 }
 
-/** Chinese substrings that mean the parcel has been collected. "待取件" does not contain any of these. */
-private val PICKED_WORDS = listOf("已取件", "已签收", "已取出", "取出", "已领取", "已代收", "签收")
-
-/** Status codes (compared upper-cased) that mean collected. */
-private val PICKED_CODES = setOf("SIGN", "SIGNED", "PICKED", "PICKED_UP", "COLLECTED")
-
 private val LOGISTIC_SIGN = Regex(
     """\\?"logisticstatus\\?"\s*:\s*\\?"(sign|signed|picked|picked_up|collected)\\?"""",
     RegexOption.IGNORE_CASE,
@@ -164,8 +159,8 @@ private val PDD_ORDER_COMPLETED = Regex(
 fun Parcel.isPickedUp(): Boolean {
     val s = status.trim()
     if (s.isNotEmpty()) {
-        if (s.uppercase() in PICKED_CODES) return true
-        if (PICKED_WORDS.any { s.contains(it) }) return true
+        if (ParcelFields.collected(s)) return true
+        if (ParcelFields.awaitingPickup(s) || s.contains("未签收") || s.contains("待签收")) return false
         if (READY_STATUS_WORDS.any { s.contains(it) }) return false
         if (TRANSIT_STATUS_WORDS.any { s.contains(it) }) return false
     }
@@ -207,7 +202,7 @@ fun Parcel.state(): ParcelState {
     if (isPickedUp()) return ParcelState.PICKED
     val s = status.trim()
     if (pickupCode.isNotEmpty()) return ParcelState.READY
-    if (s.isNotEmpty() && READY_STATUS_WORDS.any { s.contains(it) }) return ParcelState.READY
+    if (ParcelFields.awaitingPickup(s) || READY_STATUS_WORDS.any { s.contains(it) }) return ParcelState.READY
     val body = raw
     if (body.isNotEmpty()) {
         if (RAW_IN_CABINET.containsMatchIn(body)) return ParcelState.READY

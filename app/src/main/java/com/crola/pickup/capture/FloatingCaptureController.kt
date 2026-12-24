@@ -3,7 +3,9 @@ package com.crola.pickup.capture
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.os.SystemClock
 import android.provider.Settings
+import com.crola.pickup.ui.barcode.openCainiaoStation
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -24,6 +26,27 @@ object FloatingCaptureController {
     val lastSummary: StateFlow<String> = _lastSummary.asStateFlow()
 
     fun hasOverlayPermission(ctx: Context): Boolean = Settings.canDrawOverlays(ctx)
+
+    @Volatile private var stationUntil = 0L
+
+    /** Only a tap on the floating bubble reads a frame. Launching the app never does. */
+    fun requestStation(ctx: Context) {
+        if (running.value && hasOverlayPermission(ctx)) {
+            openStationForCapture(ctx)
+        } else {
+            val intent = Intent(ctx, CapturePermissionActivity::class.java)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                .putExtra(CapturePermissionActivity.EXTRA_STATION, true)
+            ctx.startActivity(intent)
+        }
+    }
+
+    internal fun openStationForCapture(ctx: Context) {
+        stationUntil = if (openCainiaoStation(ctx, forCapture = true)) SystemClock.elapsedRealtime() + 120_000L else 0L
+    }
+
+    internal fun stationRequested() = SystemClock.elapsedRealtime() < stationUntil
+    internal fun finishStationRequest() { stationUntil = 0L }
 
     fun openOverlaySettings(ctx: Context) {
         val intent = Intent(
@@ -58,7 +81,10 @@ object FloatingCaptureController {
 
     internal fun setRunning(value: Boolean) {
         _running.value = value
-        if (!value) _capturing.value = false
+        if (!value) {
+            _capturing.value = false
+            finishStationRequest()
+        }
     }
 
     internal fun setCapturing(value: Boolean) {

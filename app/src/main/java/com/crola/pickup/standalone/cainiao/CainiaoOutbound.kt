@@ -1,36 +1,22 @@
 package com.crola.pickup.standalone.cainiao
 
 import android.content.Context
-import android.util.Log
+import com.crola.pickup.model.Apps
+import com.crola.pickup.model.CainiaoStationCode
+import com.crola.pickup.model.ModuleConfig
 import com.crola.pickup.store.IngestHandler
 import com.crola.pickup.store.PickupDb
 import org.json.JSONObject
 
-/**
- * Built-in standalone Cainiao station outbound barcode fetcher (Code 128, `CS...`).
- *
- * Mirrors [com.crola.pickup.standalone.pdd.PddStandalone.fetchIdentityCode]: works directly
- * inside ParcelDock from the user's saved Taobao/Cainiao login cookies — NO Cainiao App
- * background process required!
- *
- * Resolution order:
- *  1. Built-in H5 login-state direct fetch via `mtop.cainiao.nbpickup.identity.code.mini.app`
- *     (the exact official endpoint used by Cainiao's Taobao H5 identity-code page, returning a
- *     20-char `CS20...` / `CS10...` station identity barcode valid for ~30 min).
- *  2. Local offline TOTP engine ([CainiaoTotpGenerator]) if an unexpired offline seed was
- *     previously cached.
- *  3. Optional passive fallback to the in-app Cainiao MTOP broker ([CainiaoMtopBridge]) only
- *     when neither login-state H5 nor offline seed is available (and opportunistically caches
- *     the offline TOTP seed if Cainiao happens to reply).
- *
- * Raw cookies, tokens, phone numbers, and identity codes are never logged.
- */
+/** Only display the unmodified identity code returned for the station, with a bounded lifetime. */
 object CainiaoOutbound {
-
-    private const val TAG = "PickupStandalone"
     private const val API_MINI_APP_ID = "mtop.cainiao.nbpickup.identity.code.mini.app"
-    private const val API_H5_ID_FALLBACK = "mtop.cainiao.nbpickup.identitycode.get"
+    private const val API_STATION = "mtop.cainiao.nbpickup.identitycode.get"
+    private const val UNAVAILABLE = "未获取到在线码，请在菜鸟首页亮码"
+
+    /** Config keys holding the offline TOTP seed JSON and the account that seed belongs to. */
     const val CONFIG_TOTP_SEED = "cainiao_totp_seed"
+    const val CONFIG_TOTP_SEED_UID = "cainiao_totp_seed_uid"
 
     data class Result(
         val ok: Boolean,
@@ -40,176 +26,159 @@ object CainiaoOutbound {
         val error: String = "",
     )
 
+    @Synchronized
     fun fetchIdentityCode(
         ctx: Context,
         preferredUid: String? = null,
         allowBrokerFallback: Boolean = true,
         brokerTimeoutMs: Long = 3_500L,
+        forceRefresh: Boolean = false,
     ): Result {
         val db = PickupDb.get(ctx)
-        val creds = db.credentials("cainiao")
-            .sortedWith(
-                compareByDescending<com.crola.pickup.store.CredentialRow> {
-                    !preferredUid.isNullOrEmpty() && it.uid == preferredUid
-                }.thenByDescending { it.updatedAt }
+        val uid = preferredUid?.removePrefix("cn:").orEmpty()
+        val now = System.currentTimeMillis()
+        val cfg = db.config()
+        val creds = db.credentials(Apps.CAINIAO)
+        val selected = creds.firstOrNull { uid.isEmpty() || it.uid == uid }
+        val cachedApp = CainiaoStationCode.appCaptured(cfg, uid.ifEmpty { null }, now)
+
+        if (!forceRefresh) {
+            // Automatic tick:
+            // 1) Keep fresh CS80 captured live from Cainiao App (`hook_passive`) until it expires.
+            cachedApp?.let { return Result(true, it.code, it.until, it.source) }
+            // 2) Verified offline TOTP seed (`codeTypeVerified == true` -> CS80...): zero-latency,
+            //    auto-rotates every 10 minutes with NO Cainiao App background process needed.
+            generateOffline(ctx, db, cfg, uid.ifEmpty { null }, now)?.let { if (it.ok) return it }
+        }
+
+        // Manual refresh (`forceRefresh == true`) OR no cached CS80 yet:
+        // Try native Cainiao App broker (`mtop.cainiao.nbpickup.identitycode.get.cn` -> fresh online
+        // CS80...) first when Cainiao App is alive in background, and ensure verified offline seed
+        // is cached for the next 14 days.
+        if (allowBrokerFallback && uid.isEmpty() && creds.size <= 1) {
+            val prevCode = cfg.cainiaoIdentityCode
+            val reply = CainiaoMtopBridge.fetchIdentityCodeViaBroker(
+                ctx,
+                timeoutMs = if (forceRefresh) minOf(brokerTimeoutMs, 1_800L) else brokerTimeoutMs,
             )
-
-        var lastError = ""
-        var triedAnyLogin = false
-
-        // ── Tier 1: Built-in H5 login-state direct fetch (no Cainiao App needed) ──
-        for (row in creds) {
-            val cookies = CainiaoCredential.parse(row.token)
-            if (cookies.isEmpty()) continue
-            val auth = TaobaoAuth.from(cookies)
-            if (!auth.hasLogin) continue
-            triedAnyLogin = true
-
-            val h5 = fetchViaH5(auth)
-            if (h5.ok && h5.code.isNotEmpty()) {
-                saveIdentityCode(ctx, db, h5.code, h5.expireAtMs, source = h5.source)
-                return h5
-            }
-            if (h5.error.isNotEmpty()) lastError = h5.error
-        }
-
-        // ── Tier 2: Local offline TOTP engine (100% offline, no Cainiao App needed) ──
-        val offline = generateFromCachedSeed(ctx, db)
-        if (offline != null) {
-            return offline
-        }
-
-        // ── Tier 3: Optional in-app broker fallback (for Hook-only users without H5 login) ──
-        if (allowBrokerFallback) {
-            val broker = CainiaoMtopBridge.fetchIdentityCodeViaBroker(ctx, timeoutMs = brokerTimeoutMs)
-            if (broker != null && broker.ok) {
-                val code = db.getConfig("cainiao_identity_code").trim()
-                val expireAt = db.getConfig("cainiao_identity_expire_at").toLongOrNull() ?: 0L
-                if (code.isNotEmpty()) {
-                    // Best-effort cache of the offline TOTP seed while Cainiao is awake.
-                    runCatching { CainiaoMtopBridge.tryCacheOfflineSeedViaBroker(ctx, timeoutMs = 2_500L) }
-                    IngestHandler.notifyDataChanged(ctx)
-                    return Result(ok = true, code = code, expireAtMs = expireAt, source = "broker")
+            if (reply?.ok == true) {
+                val existingSeed = CainiaoTotpGenerator.OfflineSeed.fromJson(db.getConfig(CONFIG_TOTP_SEED))
+                if (existingSeed == null || !existingSeed.isStationUsable()) {
+                    runCatching { CainiaoMtopBridge.tryCacheOfflineSeedViaBroker(ctx, timeoutMs = 2_000L) }
                 }
-            }
-        }
-
-        val friendlyErr = when {
-            !triedAnyLogin -> "请先在「我的 → 菜鸟登录」完成登录"
-            lastError.isNotEmpty() -> lastError
-            else -> "未能获取菜鸟出库码，请重试或重新登录菜鸟/淘宝"
-        }
-        return Result(ok = false, error = friendlyErr)
-    }
-
-    /** Generates a fresh code locally if an unexpired offline TOTP seed is saved. */
-    fun generateFromCachedSeed(ctx: Context, db: PickupDb = PickupDb.get(ctx)): Result? {
-        val rawSeed = db.getConfig(CONFIG_TOTP_SEED)
-        if (rawSeed.isBlank()) return null
-        val seed = CainiaoTotpGenerator.OfflineSeed.fromJson(rawSeed) ?: return null
-        val gen = CainiaoTotpGenerator.generate(seed) ?: return null
-        saveIdentityCode(ctx, db, gen.code, gen.windowExpireAtMs, source = "offline_totp")
-        Log.d(TAG, "cainiao outbound generated locally via offline TOTP len=${gen.code.length}")
-        return Result(
-            ok = true,
-            code = gen.code,
-            expireAtMs = gen.windowExpireAtMs,
-            source = "offline_totp",
-        )
-    }
-
-    /** Calls Taobao/Cainiao H5 MTOP endpoints directly using the saved Taobao cookie snapshot. */
-    fun fetchViaH5(auth: TaobaoAuth): Result {
-        val client = MtopClient(auth.cookieHeader)
-        val attempts = listOf(
-            Triple(
-                API_MINI_APP_ID,
-                "1.0",
-                JSONObject().put("appName", "TAOBAO").put("positionName", "TAOBAO_GUOGUO"),
-            ),
-            Triple(
-                API_MINI_APP_ID,
-                "1.0",
-                JSONObject().put("appName", "TAOBAO").put("positionName", "GUOGUO"),
-            ),
-            Triple(
-                API_H5_ID_FALLBACK,
-                "1.0",
-                JSONObject().put("appName", "GUOGUO").put("verifyVersion", "V2"),
-            ),
-        )
-        var lastError = ""
-        for ((api, version, body) in attempts) {
-            val res = try {
-                client.call(api, version, body)
-            } catch (t: Throwable) {
-                lastError = t.message ?: t.javaClass.simpleName
-                continue
-            }
-            Log.d(TAG, "cainiao outbound h5 api=$api ret=${res.retCode} http=${res.httpCode}")
-            if (!res.ok) {
-                if (res.retCode.contains("SESSION") || res.retCode.contains("LOGIN")) {
-                    return Result(ok = false, error = "菜鸟/淘宝登录态已过期，请前往「我的 → 菜鸟登录」重新登录")
+                val afterApp = CainiaoStationCode.appCaptured(db.config(), null, System.currentTimeMillis())
+                if (afterApp != null && (!forceRefresh || afterApp.code != prevCode)) {
+                    return Result(true, afterApp.code, afterApp.until, afterApp.source)
                 }
-                lastError = res.retText().take(60)
-                continue
-            }
-            val model = res.json?.optJSONObject("data")?.optJSONObject("model") ?: continue
-            val code = model.optString("identityCode", "").trim()
-            if (code.isNotEmpty()) {
-                val expireAtMs = parseExpireAtMs(model.opt("expireTime"))
-                return Result(
-                    ok = true,
-                    code = code,
-                    expireAtMs = expireAtMs,
-                    source = "h5_mini_app",
-                )
-            }
-            if (model.has("mobileExists") && !model.optBoolean("mobileExists", true)) {
-                lastError = "当前淘宝/菜鸟账号未绑定手机号，请先绑定手机号"
+                val result = parseModel(reply.data?.optJSONObject("model"), "broker")
+                if (result.ok) return persist(ctx, db, result, "")
+                if (afterApp != null) return Result(true, afterApp.code, afterApp.until, afterApp.source)
             }
         }
-        return Result(ok = false, error = lastError.ifEmpty { "菜鸟暂未返回出库码，请确认账号已绑定取件手机号" })
+
+        // When Cainiao App is NOT running in background during a manual refresh, immediately switch
+        // to the verified offline TOTP generator (`local_totp` -> valid CS80..., no Cainiao process
+        // needed!) rather than getting stuck on an old `hook_passive` code or falling back to CS10.
+        if (forceRefresh) {
+            generateOffline(ctx, db, cfg, uid.ifEmpty { null }, now)?.let { if (it.ok) return it }
+        }
+
+        // Last-resort Taobao H5 fallback (`h5_station` CS80 first, then `h5_guoguo` CS10) when
+        // Cainiao App is not running and no verified offline TOTP seed has been captured yet.
+        var failure = Result(false, error = "请登录淘宝或在菜鸟首页亮码")
+        if (selected != null) {
+            val auth = TaobaoAuth.from(CainiaoCredential.parse(selected.token))
+            if (auth.hasLogin && auth.uid == selected.uid) {
+                failure = fetchViaH5(auth)
+                if (failure.ok) return persist(ctx, db, failure, selected.uid)
+            }
+        }
+        // If manual refresh failed everywhere but a valid hook capture still exists, keep it.
+        if (forceRefresh && cachedApp != null) {
+            return Result(true, cachedApp.code, cachedApp.until, cachedApp.source)
+        }
+        return failure
     }
 
-    fun parseExpireAtMs(raw: Any?, nowMs: Long = System.currentTimeMillis()): Long {
-        val sec = when (raw) {
-            is Number -> raw.toLong()
-            is String -> raw.trim().toLongOrNull() ?: 0L
-            else -> 0L
-        }
-        return when {
-            sec > 1_000_000_000_000L -> sec
-            sec > 1_000_000_000L -> sec * 1000L
-            sec > 0L -> nowMs + sec.coerceAtLeast(60L) * 1000L
-            else -> nowMs + 25L * 60L * 1000L
-        }
-    }
-
-    fun saveIdentityCode(
+    /**
+     * Mints the current TOTP window's code from the cached seed. Returns null when there is no
+     * seed, the seed is expired, or it belongs to another account; the caller then falls through
+     * to the hook capture / H5 / broker path unchanged.
+     */
+    private fun generateOffline(
         ctx: Context,
         db: PickupDb,
-        code: String,
-        expireAtMs: Long,
-        expireRaw: String = "",
-        source: String = "h5_mini_app",
-    ) {
-        if (code.isBlank()) return
-        db.setConfig("cainiao_identity_code", code.trim())
-        if (expireRaw.isNotEmpty()) {
-            db.setConfig("cainiao_identity_expire", expireRaw)
-        } else if (expireAtMs > 0L) {
-            db.setConfig("cainiao_identity_expire", expireAtMs.toString())
-        }
-        if (expireAtMs > 0L) {
-            db.setConfig("cainiao_identity_expire_at", expireAtMs.toString())
-        }
-        db.setConfig("cainiao_identity_source", source)
-        IngestHandler.notifyDataChanged(ctx)
+        cfg: ModuleConfig,
+        account: String?,
+        now: Long,
+    ): Result? {
+        val seed = CainiaoTotpGenerator.OfflineSeed.fromJson(cfg.cainiaoTotpSeed) ?: return null
+        val bound = cfg.cainiaoTotpSeedUid.trim()
+        // An unattributed seed is never served; a seed bound elsewhere is not this account's.
+        if (bound.isEmpty()) return null
+        if (account != null && bound != account) return null
+        // Never serve legacy/unverified seeds whose codeType slot (A..F) was guessed instead of
+        // paired with Cainiao's request / IdentityBean — guessing fails 5 out of 6 times at stations.
+        if (!seed.isStationUsable(now)) return null
+        val gen = CainiaoTotpGenerator.generate(seed, now) ?: return null
+        val source = CainiaoStationCode.SOURCE_LOCAL_TOTP
+        if (!CainiaoStationCode.accepts(gen.code, source)) return null
+        if (gen.windowExpireAtMs <= now) return null
+        // Same window, same code, already stored: skip the write so the 15 s refresh tick does
+        // not touch SQLite for nothing.
+        if (cfg.cainiaoIdentityCode == gen.code && cfg.cainiaoIdentitySource == source &&
+            cfg.cainiaoIdentityExpireAt == gen.windowExpireAtMs && cfg.cainiaoIdentityUid == bound
+        ) return Result(true, gen.code, gen.windowExpireAtMs, source)
+        return persist(ctx, db, Result(true, gen.code, gen.windowExpireAtMs, source), bound)
     }
 
-    fun saveOfflineSeed(db: PickupDb, seed: CainiaoTotpGenerator.OfflineSeed) {
-        if (!seed.isValid()) return
-        db.setConfig(CONFIG_TOTP_SEED, seed.toJson())
+    private fun persist(ctx: Context, db: PickupDb, result: Result, uid: String): Result {
+        if (!db.saveCainiaoCode(result.code, result.expireAtMs, result.source, uid)) {
+            return Result(false, error = "出库码未替换，请查看当前来源或重试")
+        }
+        IngestHandler.notifyDataChanged(ctx)
+        return result
+    }
+
+    internal fun parseModel(model: JSONObject?, source: String, now: Long = System.currentTimeMillis()): Result {
+        if (model == null) return Result(false, error = UNAVAILABLE)
+        if (!model.optBoolean("mobileExists", true)) {
+            return Result(false, error = "请先在菜鸟绑定取件手机号")
+        }
+        val code = model.optString("identityCode", "").trim()
+        if (!CainiaoStationCode.accepts(code, source)) return Result(false, error = UNAVAILABLE)
+        val until = CainiaoStationCode.expiration(model.opt("expireTime"), now)
+        if (until <= now) return Result(false, error = "出库码过期或有效期不明，请在菜鸟首页亮码")
+        return Result(true, code, until, source)
+    }
+
+    private fun fetchViaH5(auth: TaobaoAuth): Result {
+        val client = MtopClient(auth.cookieHeader)
+        // Prefer native station endpoint (`h5_station` -> CS80) before Taobao-Guoguo (`h5_guoguo` -> CS10).
+        // TAOBAO_GUOGUO (`CS20`) is never requested; it is rejected at stations.
+        val attempts = listOf(
+            Triple(API_STATION, "h5_station", JSONObject().put("appName", "GUOGUO").put("verifyVersion", "V2")),
+            Triple(API_MINI_APP_ID, "h5_guoguo", JSONObject().put("appName", "TAOBAO").put("positionName", "GUOGUO")),
+        )
+        var failure = Result(false, error = UNAVAILABLE)
+        for ((api, source, body) in attempts) {
+            val res = try {
+                client.call(api, "1.0", body)
+            } catch (_: Exception) {
+                failure = Result(false, error = "菜鸟网络请求失败，请重试")
+                continue
+            }
+            if (!res.ok) {
+                if (res.retCode.contains("SESSION") || res.retCode.contains("LOGIN")) {
+                    return Result(false, error = "登录已过期，请重新登录菜鸟/淘宝")
+                }
+                continue
+            }
+            val model = res.json?.optJSONObject("data")?.optJSONObject("model")
+            val parsed = parseModel(model, source)
+            if (parsed.ok || model?.optBoolean("mobileExists", true) == false) return parsed
+            if (model?.has("identityCode") == true) failure = parsed
+        }
+        return failure
     }
 }

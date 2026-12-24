@@ -75,6 +75,7 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.crola.pickup.BuildConfig
 import com.crola.pickup.R
 import com.crola.pickup.capture.FloatingCaptureController
 import com.crola.pickup.live.LiveActivityManager
@@ -391,7 +392,7 @@ fun MineScreen(
                             )
                             AddAccountButton(
                                 dotColor = c.pdd,
-                                label = "拼多多登录",
+                                label = "拼多多 Hook 同步",
                                 onClick = {
                                     haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                     openClass("com.crola.pickup.standalone.pdd.PddStandaloneActivity")
@@ -529,7 +530,7 @@ fun MineScreen(
             item(key = "mine-foot", contentType = "foot") {
                 Spacer(Modifier.height(18.dp))
                 Text(
-                    text = "ParcelDock · 取件码助手 v1.0.2",
+                    text = "ParcelDock · 取件码助手 v${BuildConfig.VERSION_NAME}",
                     style = Type.caption,
                     color = c.inkFaint,
                     modifier = Modifier.fillMaxWidth(),
@@ -660,7 +661,7 @@ private fun AuthorProfileCard(
             )
             Spacer(Modifier.height(2.dp))
             Text(
-                text = "ParcelDock v1.0.2 · 开源仓库",
+                text = "ParcelDock v${BuildConfig.VERSION_NAME} · 开源仓库",
                 style = Type.caption.copy(fontWeight = FontWeight.Medium),
                 color = c.accent,
                 maxLines = 1,

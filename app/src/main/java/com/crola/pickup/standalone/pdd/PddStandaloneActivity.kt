@@ -1,9 +1,12 @@
 package com.crola.pickup.standalone.pdd
 
 import android.content.Context
+import android.content.Intent
 import android.os.Bundle
 import android.util.Log
+import android.webkit.CookieManager
 import android.webkit.WebView
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
@@ -20,6 +23,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Refresh
@@ -37,12 +41,14 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import com.crola.pickup.standalone.WebProfiles
 import com.crola.pickup.store.CredentialRow
 import com.crola.pickup.store.PickupDb
 import com.crola.pickup.ui.components.ActionButton
@@ -120,6 +126,7 @@ private const val LOG_TAG = "PddStandalone"
 private fun PddStandaloneScreen(app: Context, extras: PddExtras, onBack: () -> Unit) {
     val c = Tokens.colors
     val context = LocalContext.current
+    val isTablet = LocalConfiguration.current.smallestScreenWidthDp >= 600
     // With the keyboard open, Back should dismiss the IME, not finish the page.
     val imeVisible = WindowInsets.isImeVisible
     val keyboard = LocalSoftwareKeyboardController.current
@@ -133,7 +140,8 @@ private fun PddStandaloneScreen(app: Context, extras: PddExtras, onBack: () -> U
     val scope = rememberCoroutineScope()
 
     var creds by remember { mutableStateOf<List<CredentialRow>>(emptyList()) }
-    var statusLine by remember { mutableStateOf("正在读取已保存的拼多多凭证…") }
+    var hookEnv by remember { mutableStateOf(PddStandalone.HookEnvStatus(false, false, false, false, 0)) }
+    var statusLine by remember { mutableStateOf("正在读取拼多多 Hook 状态与已保存凭证…") }
     var refreshBusy by remember { mutableStateOf(false) }
     var results by remember { mutableStateOf<List<PddStandalone.AccountFetch>>(emptyList()) }
     var resultsNote by remember { mutableStateOf("") }
@@ -147,34 +155,47 @@ private fun PddStandaloneScreen(app: Context, extras: PddExtras, onBack: () -> U
     var h5Open by remember { mutableStateOf(false) }
 
     suspend fun reloadCreds() {
-        val rows = withContext(Dispatchers.IO) {
-            runCatching { PickupDb.get(app).credentials("pdd") }.getOrDefault(emptyList())
+        val (rows, env) = withContext(Dispatchers.IO) {
+            val r = runCatching { PickupDb.get(app).credentials("pdd") }.getOrDefault(emptyList())
+                .sortedBy { PddStandalone.kindPriority(it.kind) }
+            val e = runCatching { PddStandalone.hookEnvStatus(app) }
+                .getOrDefault(PddStandalone.HookEnvStatus(false, false, false, false, 0))
+            r to e
         }
         creds = rows
-        statusLine = "已保存 ${rows.size} 个拼多多账号"
-        Log.i(LOG_TAG, "credentials=${rows.size}")
+        hookEnv = env
+        statusLine = when {
+            env.hasHookToken -> "Hook 已就绪（同会话不顶号）· 已保存 ${rows.size} 个拼多多账号"
+            rows.isNotEmpty() -> "已保存 ${rows.size} 个拼多多账号（建议通过拼多多 App Hook 同步）"
+            else -> "请在 LSPosed 勾选拼多多并打开拼多多 App，自动同步快递与取件码"
+        }
+        Log.i(LOG_TAG, "credentials=${rows.size} hookToken=${env.hasHookToken}")
     }
 
-    fun startRefreshAll() {
+    fun startRefreshAll(onlyUid: String? = null) {
         if (refreshBusy) return
         refreshBusy = true
         results = emptyList()
-        resultsNote = "正在刷新全部账号（order_list_v4 → shipping/track）…"
+        resultsNote = if (onlyUid != null) "正在同步刚登录的账号…" else "正在同步已保存账号的包裹…"
         scope.launch {
-            val list = withContext(Dispatchers.IO) {
-                runCatching { PddStandalone.fetchAndStoreAll(app) }.getOrDefault(emptyList())
+            try {
+                val attempt = withContext(Dispatchers.IO) {
+                    runCatching { PddStandalone.fetchAndStoreAll(app, onlyUid) }
+                }
+                val list = attempt.getOrDefault(emptyList())
+                results = list
+                reloadCreds()
+                resultsNote = when {
+                    attempt.isFailure -> "同步失败，请稍后重试"
+                    list.isEmpty() -> "未找到可同步的账号"
+                    list.all { it.error.isNotEmpty() && it.parcels == 0 } -> "同步未完成，请检查登录状态"
+                    list.any { it.error.isNotEmpty() } -> "部分同步成功，共 ${list.sumOf { it.parcels }} 个包裹"
+                    else -> "同步完成，共 ${list.sumOf { it.parcels }} 个包裹，${list.sumOf { it.withCode }} 个取件码"
+                }
+                statusLine = resultsNote
+            } finally {
+                refreshBusy = false
             }
-            for (r in list) {
-                Log.i(
-                    LOG_TAG,
-                    "refresh uid=${r.uid} label=${r.label} orders=${r.orders} shipped=${r.shipped} " +
-                        "parcels=${r.parcels} withCode=${r.withCode} error=${r.error}",
-                )
-            }
-            refreshBusy = false
-            results = list
-            resultsNote = if (list.isEmpty()) "没有可刷新的账号" else "刷新完成：${list.size} 个账号"
-            reloadCreds()
         }
     }
 
@@ -227,6 +248,7 @@ private fun PddStandaloneScreen(app: Context, extras: PddExtras, onBack: () -> U
         extras.deleteUid?.takeIf { it.isNotBlank() }?.let { uid ->
             withContext(Dispatchers.IO) {
                 runCatching { PickupDb.get(app).deleteCredential("pdd", uid) }
+                runCatching { PddStandalone.clearH5Session(app) }
             }
             Log.i(LOG_TAG, "auto delete credential uid=$uid")
         }
@@ -235,16 +257,59 @@ private fun PddStandaloneScreen(app: Context, extras: PddExtras, onBack: () -> U
     }
 
     StandalonePage(
-        title = "PDD 直取 · 多账号",
-        subtitle = "已保存 ${creds.size} 个拼多多账号",
+        title = "拼多多 · Hook 优先同步",
+        subtitle = if (hookEnv.hasHookToken) "Hook 会话已接管 · 不顶号" else "已保存 ${creds.size} 个拼多多账号",
         onBack = onBack,
     ) {
         item(key = "status") {
             Notice(
                 text = statusLine,
-                tone = Tone.NEUTRAL,
+                tone = if (hookEnv.hasHookToken) Tone.SUCCESS else Tone.NEUTRAL,
                 modifier = Modifier.padding(horizontal = Space.xl).padding(top = Space.xs),
             )
+        }
+
+        item(key = "hook-head") {
+            SectionLabel("Hook 自动同步（推荐 · 同会话不顶号）")
+        }
+        item(key = "hook-card") {
+            StandaloneCard {
+                Text(
+                    text = "因拼多多限制多设备登录，模块优先通过 LSPosed Hook 直接复用本机拼多多 App 会话，自动同步包裹、物流、取件码与出库码，不会顶掉手机 App 登录。",
+                    style = Type.meta,
+                    color = c.inkSoft,
+                )
+                Spacer(Modifier.height(10.dp))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    MetaChip(
+                        text = if (hookEnv.hasHookToken) "App Token 已同步" else "等待 App Token",
+                        color = if (hookEnv.hasHookToken) c.success else c.inkSoft,
+                        container = if (hookEnv.hasHookToken) c.successSoft else c.surfaceAlt,
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    MetaChip(
+                        text = if (hookEnv.hasHeaders && hookEnv.hasEtag) "请求环境已采集" else "待打开拼多多",
+                        color = if (hookEnv.hasHeaders && hookEnv.hasEtag) c.success else c.inkSoft,
+                        container = if (hookEnv.hasHeaders && hookEnv.hasEtag) c.successSoft else c.surfaceAlt,
+                    )
+                }
+                Spacer(Modifier.height(12.dp))
+                ActionButton(
+                    label = "打开拼多多 App 同步会话与包裹",
+                    primary = !hookEnv.hasHookToken,
+                    icon = PickupIcons.OpenExternal,
+                    onClick = {
+                        val launch = context.packageManager.getLaunchIntentForPackage(PddStandalone.PKG)
+                        if (launch != null) {
+                            launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED)
+                            runCatching { context.startActivity(launch) }
+                        } else {
+                            Toast.makeText(context, "未安装拼多多 App", Toast.LENGTH_SHORT).show()
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
         }
 
         item(key = "accounts-head") {
@@ -254,7 +319,7 @@ private fun PddStandaloneScreen(app: Context, extras: PddExtras, onBack: () -> U
             StandaloneCard {
                 if (creds.isEmpty()) {
                     Text(
-                        text = "暂无凭证。请在拼多多 App 登录，或手动导入 pinUserFile JSON。",
+                        text = "暂无凭证。请在 LSPosed 勾选拼多多并打开拼多多 App 登录，模块会自动捕获同会话凭证。",
                         style = Type.meta,
                         color = c.inkFaint,
                     )
@@ -272,7 +337,7 @@ private fun PddStandaloneScreen(app: Context, extras: PddExtras, onBack: () -> U
         }
         item(key = "refresh") {
             ActionButton(
-                label = if (refreshBusy) "正在刷新全部账号…" else "刷新全部账号",
+                label = if (refreshBusy) "正在同步全部账号…" else "立即同步包裹与取件码",
                 onClick = { startRefreshAll() },
                 enabled = !refreshBusy,
                 icon = Icons.Filled.Refresh,
@@ -284,7 +349,7 @@ private fun PddStandaloneScreen(app: Context, extras: PddExtras, onBack: () -> U
         }
         if (results.isNotEmpty() || resultsNote.isNotEmpty()) {
             item(key = "results") {
-                StandaloneCard(modifier = Modifier.padding(top = 12.dp), title = "刷新结果") {
+                StandaloneCard(modifier = Modifier.padding(top = 12.dp), title = "同步结果") {
                     if (resultsNote.isNotEmpty()) {
                         Text(
                             text = resultsNote,
@@ -308,25 +373,34 @@ private fun PddStandaloneScreen(app: Context, extras: PddExtras, onBack: () -> U
                         )
                         if (r.error.isNotEmpty()) {
                             Spacer(Modifier.height(4.dp))
-                            Notice(text = "失败：${r.error}", tone = Tone.DANGER)
+                            Notice(text = r.error, tone = Tone.DANGER)
                         }
                     }
                 }
             }
         }
 
-        item(key = "h5-head") { SectionLabel("拼多多账号登录（H5）") }
+        item(key = "h5-head") { SectionLabel("H5 网页登录（备用 · 可能顶掉 App 登录）") }
         item(key = "h5-card") {
             StandaloneCard {
-                Text(
-                    text = "在 H5 页面完成登录，登录成功后自动保存账号凭证。",
-                    style = Type.meta,
-                    color = c.inkFaint,
+                Notice(
+                    text = "注意：拼多多限制设备登录数，使用 H5 网页登录可能会导致本机拼多多 App 被挤下线。已启用 LSPosed Hook 时无需使用此入口。",
+                    tone = Tone.DANGER,
                 )
                 Spacer(Modifier.height(10.dp))
                 ActionButton(
-                    label = "H5 登录",
-                    onClick = { h5Open = true },
+                    label = if (isTablet) "平板网页登录" else "网页登录",
+                    primary = false,
+                    enabled = !refreshBusy,
+                    onClick = {
+                        // A fresh login must start from a clean PDD profile: otherwise the old
+                        // PDDAccessToken in the cookie jar is re-captured the moment the page
+                        // loads, and the user can never get to the login form again.
+                        scope.launch {
+                            withContext(Dispatchers.IO) { runCatching { PddStandalone.clearH5Session(app) } }
+                            h5Open = true
+                        }
+                    },
                     icon = PickupIcons.OpenExternal,
                     modifier = Modifier.fillMaxWidth(),
                 )
@@ -377,6 +451,9 @@ private fun PddStandaloneScreen(app: Context, extras: PddExtras, onBack: () -> U
                 scope.launch {
                     withContext(Dispatchers.IO) {
                         runCatching { PickupDb.get(app).deleteCredential("pdd", row.uid) }
+                        // Also drop the PDD WebView profile's cookies: otherwise opening the login
+                        // page would immediately re-capture the stale PDDAccessToken and save it back.
+                        runCatching { PddStandalone.clearH5Session(app, row.token) }
                     }
                     Log.i(LOG_TAG, "delete credential uid=${row.uid}")
                     reloadCreds()
@@ -391,6 +468,12 @@ private fun PddStandaloneScreen(app: Context, extras: PddExtras, onBack: () -> U
             properties = DialogProperties(usePlatformDefaultWidth = false),
         ) {
             val web = remember { WebView(context) }
+            // PDD's login page keeps its own WebView profile so signing in here never disturbs the
+            // Taobao/Douyin cookie jars; older WebViews without multi-profile fall back to the
+            // shared store, which is exactly the previous behaviour.
+            val h5Cookies = remember(web) {
+                WebProfiles.bind(web, WebProfiles.PDD) ?: CookieManager.getInstance()
+            }
             var savedOnce by remember { mutableStateOf(false) }
 
             fun handleSession(s: PddStandalone.Session?) {
@@ -406,9 +489,9 @@ private fun PddStandaloneScreen(app: Context, extras: PddExtras, onBack: () -> U
                     } else {
                         "H5 登录成功但未能写入凭证"
                     }
-                    Log.i(LOG_TAG, "h5 login saved=$saved uidTail=${s.uid.takeLast(4)} tokenLen=${s.accessToken.length}")
                     reloadCreds()
-                    if (saved) startRefreshAll()
+                    if (saved) startRefreshAll(s.uid.takeIf { it.isNotBlank() })
+                    else statusLine = "登录信息未保存，请重试"
                 }
             }
 
@@ -417,7 +500,7 @@ private fun PddStandaloneScreen(app: Context, extras: PddExtras, onBack: () -> U
             LaunchedEffect(web) {
                 while (h5Open && !savedOnce) {
                     delay(1000L)
-                    val s = runCatching { PddStandalone.readH5Session() }.getOrNull()
+                    val s = runCatching { PddStandalone.readH5Session(h5Cookies) }.getOrNull()
                     if (s != null) {
                         handleSession(s)
                         break
@@ -426,7 +509,7 @@ private fun PddStandaloneScreen(app: Context, extras: PddExtras, onBack: () -> U
             }
 
             DisposableEffect(web) {
-                PddStandalone.setupH5Login(web) { s -> handleSession(s) }
+                PddStandalone.setupH5Login(web, h5Cookies) { s -> handleSession(s) }
                 onDispose {
                     runCatching {
                         web.loadUrl("about:blank")
@@ -438,8 +521,9 @@ private fun PddStandaloneScreen(app: Context, extras: PddExtras, onBack: () -> U
             val webShape = RoundedCornerShape(Radius.plate)
             Column(
                 modifier = Modifier
+                    .widthIn(max = 760.dp)
                     .fillMaxWidth()
-                    .fillMaxHeight(0.88f)
+                    .fillMaxHeight(if (isTablet) 0.94f else 0.88f)
                     .padding(horizontal = 14.dp, vertical = 18.dp)
                     .clip(sheetShape)
                     .background(c.surface)
@@ -448,7 +532,7 @@ private fun PddStandaloneScreen(app: Context, extras: PddExtras, onBack: () -> U
             ) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Column(Modifier.weight(1f)) {
-                        Text("拼多多 H5 登录", style = Type.title, color = c.ink)
+                        Text(if (isTablet) "拼多多平板网页登录" else "拼多多网页登录", style = Type.title, color = c.ink)
                         Text("通过验证或登录成功后自动保存并同步", style = Type.caption, color = c.inkFaint)
                     }
                     RowAction(
@@ -461,7 +545,7 @@ private fun PddStandaloneScreen(app: Context, extras: PddExtras, onBack: () -> U
                         label = "检测登录",
                         color = c.accent,
                         onClick = {
-                            val s = runCatching { PddStandalone.readH5Session() }.getOrNull()
+                            val s = runCatching { PddStandalone.readH5Session(h5Cookies) }.getOrNull()
                             if (s != null) {
                                 handleSession(s)
                             } else {
@@ -504,10 +588,16 @@ private fun PddCredentialRow(row: CredentialRow, onDelete: () -> Unit) {
                     maxLines = 1,
                 )
                 Spacer(Modifier.width(6.dp))
+                val kindLabel = when {
+                    PddStandalone.isHookAppKind(row.kind) -> "App Hook（不顶号）"
+                    row.kind.startsWith("h5", ignoreCase = true) -> "H5 备用"
+                    row.kind == "manual" -> "手动导入"
+                    else -> row.kind.ifEmpty { "未知来源" }
+                }
                 MetaChip(
-                    text = row.kind.ifEmpty { "未知来源" },
-                    color = c.inkSoft,
-                    container = c.surfaceAlt,
+                    text = kindLabel,
+                    color = if (PddStandalone.isHookAppKind(row.kind)) c.success else c.inkSoft,
+                    container = if (PddStandalone.isHookAppKind(row.kind)) c.successSoft else c.surfaceAlt,
                 )
             }
             Spacer(Modifier.height(3.dp))

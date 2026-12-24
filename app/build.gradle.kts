@@ -12,8 +12,8 @@ android {
         applicationId = "io.github.ldxm666.parceldock"
         minSdk = 28
         targetSdk = 35
-        versionCode = 10002
-        versionName = "1.0.2"
+        versionCode = 10003
+        versionName = "1.0.3"
         // Match existing arm64-v8a jniLibs and drop ~29 MB of unused x86/x86_64/32-bit ML Kit libs.
         ndk {
             abiFilters += listOf("arm64-v8a")
@@ -36,6 +36,7 @@ android {
     }
 
     buildFeatures {
+        buildConfig = true
         compose = true
     }
 
@@ -73,6 +74,8 @@ dependencies {
     implementation("androidx.compose.material:material-icons-core")
     implementation("androidx.activity:activity-compose:1.9.3")
     implementation("androidx.lifecycle:lifecycle-runtime-compose:2.8.7")
+    // Keep the optional Douyin sign-in page separate from other providers' WebView sessions.
+    implementation("androidx.webkit:webkit:1.12.1")
 
     // Frosted-glass bottom bar. Apache-2.0, built against Compose 1.7.x / Kotlin 2.0.21.
     implementation("dev.chrisbanes.haze:haze:1.1.0")
@@ -82,6 +85,8 @@ dependencies {
 
     // Offline on-device Chinese + Latin OCR for floating-bubble screen capture (UI/service process only).
     implementation("com.google.mlkit:text-recognition-chinese:16.0.1")
+    // Decode the actual Code 128 bars on user-initiated captures, including the check symbol.
+    implementation("com.google.zxing:core:3.5.3")
 
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.json:json:20240303")

@@ -10,8 +10,10 @@ import org.json.JSONObject
  *   {"v":1,"cookies":{"cookie2":"…","unb":"…", …}}
  *
  * The snapshot contains session secrets, so it is never logged and never rendered; the UI
- * only shows cookie counts. The jar is global to the WebView, so switching accounts is
- * "clear jar -> write this snapshot -> flush".
+ * only shows cookie counts. Callers pass the CookieManager of the Cainiao WebView profile
+ * (or the shared jar when the device WebView has no multi-profile support), so switching
+ * accounts is "clear that jar -> write this snapshot -> flush" and never touches another
+ * provider's cookies.
  */
 object CainiaoCredential {
 
@@ -59,10 +61,12 @@ object CainiaoCredential {
 
     fun count(token: String?): Int = parse(token).size
 
-    /** Writes [cookies] into the WebView jar as host-only cookies on every taobao host we read. */
-    fun apply(cookies: Map<String, String>) {
+    /**
+     * Writes [cookies] into [manager] as host-only cookies on every taobao host we read.
+     * [manager] defaults to the shared jar so existing callers keep working unchanged.
+     */
+    fun apply(cookies: Map<String, String>, manager: CookieManager = CookieManager.getInstance()) {
         if (cookies.isEmpty()) return
-        val manager = CookieManager.getInstance()
         for (url in COOKIE_URLS) {
             for ((name, value) in cookies) {
                 try {
@@ -74,18 +78,20 @@ object CainiaoCredential {
         manager.flush()
     }
 
-    /** Clears the whole jar, writes [cookies], flushes, then invokes [onDone]. */
-    fun replaceAll(cookies: Map<String, String>, onDone: () -> Unit = {}) {
-        val manager = CookieManager.getInstance()
+    /** Clears [manager]'s whole jar, writes [cookies], flushes, then invokes [onDone]. */
+    fun replaceAll(
+        cookies: Map<String, String>,
+        manager: CookieManager = CookieManager.getInstance(),
+        onDone: () -> Unit = {},
+    ) {
         manager.removeAllCookies { _ ->
-            apply(cookies)
+            apply(cookies, manager)
             onDone()
         }
     }
 
-    /** Clears the whole jar (async) and flushes. */
-    fun clear(onDone: () -> Unit = {}) {
-        val manager = CookieManager.getInstance()
+    /** Clears [manager]'s whole jar (async) and flushes. */
+    fun clear(manager: CookieManager = CookieManager.getInstance(), onDone: () -> Unit = {}) {
         manager.removeAllCookies { _ ->
             manager.flush()
             onDone()

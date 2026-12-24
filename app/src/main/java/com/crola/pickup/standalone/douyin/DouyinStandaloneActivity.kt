@@ -3,11 +3,8 @@ package com.crola.pickup.standalone.douyin
 import android.annotation.SuppressLint
 import android.content.Context
 import android.os.Bundle
-import android.util.Log
 import android.view.MotionEvent
-import android.webkit.ConsoleMessage
 import android.webkit.CookieManager
-import android.webkit.JsResult
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
@@ -43,9 +40,12 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
+import androidx.webkit.WebViewCompat
+import androidx.webkit.WebViewFeature
 import com.crola.pickup.model.Apps
-import com.crola.pickup.service.AutoFetch
-import com.crola.pickup.standalone.h5.H5ResponseBridge
 import com.crola.pickup.store.CredentialRow
 import com.crola.pickup.store.IngestHandler
 import com.crola.pickup.store.PickupDb
@@ -95,7 +95,6 @@ class DouyinStandaloneActivity : ComponentActivity() {
 }
 
 private const val DY_LOGIN_URL = "https://www.douyin.com/login_page?service=https%3A%2F%2Fwww.douyin.com%2F"
-private const val DY_LOG_TAG = "DouyinStandalone"
 // Standard Android Mobile Chrome UA activates Douyin login_page's native single-column H5 panel
 // (`isH5 = /Mobi|Android|iPhone/i.test(navigator.userAgent)` -> `douyin_login_comp_h5_panel`, 283px wide)
 // instead of the 726px two-column desktop modal that clips on phone screens.
@@ -174,21 +173,27 @@ private fun DouyinStandaloneScreen(app: Context, onBack: () -> Unit) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val web = remember { WebView(context) }
+    val profileManager = remember(web) {
+        if (WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)) {
+            WebViewCompat.setProfile(web, "parceldock_douyin")
+            WebViewCompat.getProfile(web).cookieManager
+        } else null
+    }
+    val isolated = profileManager != null
+    val loginManager = profileManager ?: CookieManager.getInstance()
 
     var accounts by remember { mutableStateOf<List<CredentialRow>>(emptyList()) }
-    var loggedIn by remember { mutableStateOf(false) }
-    var showLoginWeb by remember { mutableStateOf(true) }
-    var authLabel by remember { mutableStateOf("") }
-    var currentUid by remember { mutableStateOf("") }
-    var cookieSummary by remember { mutableStateOf("") }
-    var resultText by remember {
-        mutableStateOf("完成抖音 H5 登录后自动保存凭证并在后台自动同步订单物流与取件码；支持多账号切换与定期自动刷新。")
-    }
+    var active by remember { mutableStateOf<DouyinAuth?>(null) }
+    var showLoginWeb by remember { mutableStateOf(false) }
+    var loginExpired by remember { mutableStateOf(false) }
+    var resultText by remember { mutableStateOf("正在检查本机已保存的抖音商城账号…") }
     var resultTone by remember { mutableStateOf(Tone.NEUTRAL) }
-    var busy by remember { mutableStateOf(false) }
+    var busy by remember { mutableStateOf(true) }
     var refreshingAll by remember { mutableStateOf(false) }
     var pendingDelete by remember { mutableStateOf<CredentialRow?>(null) }
-    val lastSyncedUid = remember { arrayOfNulls<String>(1) }
+    val currentUid = active?.uid.orEmpty()
+    val authLabel = active?.label.orEmpty()
+    val loggedIn = active != null && !loginExpired
 
     fun reloadAccounts() {
         scope.launch {
@@ -198,145 +203,106 @@ private fun DouyinStandaloneScreen(app: Context, onBack: () -> Unit) {
         }
     }
 
-    /** Persists login state and immediately runs background API sync for orders, logistics & pickup codes. */
-    fun syncAccountNow(auth: DouyinAuth, triggerReason: String) {
-        if (!auth.hasLogin || busy) return
+    fun syncAccountNow(auth: DouyinAuth, fromLogin: Boolean = false) {
+        if (!auth.hasLogin || busy || refreshingAll) return
         busy = true
-        resultText = "$triggerReason：正在自动拉取抖音商城订单与快递物流…"
+        active = auth
+        loginExpired = false
+        if (showLoginWeb) {
+            showLoginWeb = false
+            web.stopLoading()
+        }
+        resultText = "正在同步抖音商城订单与快递物流…"
         resultTone = Tone.NEUTRAL
         scope.launch {
-            val (outcome, written) = withContext(Dispatchers.IO) {
-                DouyinCredential.apply(auth.cookies)
-                val out = runCatching { DouyinFetcher.fetch(auth) }.getOrNull()
-                var count = 0
-                if (out != null) {
+            try {
+                val (outcome, written) = withContext(Dispatchers.IO) {
+                    val out = DouyinFetcher.fetch(auth)
+                    if (out.needsRelogin) return@withContext out to 0
                     val db = PickupDb.get(app)
-                    val now = System.currentTimeMillis()
-                    if (out.auth.hasLogin) {
-                        if (out.auth.uid != auth.uid && auth.uid.isNotEmpty()) {
-                            db.mergeAccount(Apps.DOUYIN, auth.uid, out.auth.uid)
-                            db.deleteCredential(Apps.DOUYIN, auth.uid)
-                            db.deleteAccount(Apps.DOUYIN, auth.uid)
-                        }
+                    if (!fromLogin && (out.auth.uid != auth.uid ||
+                            db.credentials(Apps.DOUYIN).none { it.uid == auth.uid })) {
+                        return@withContext out.copy(
+                            ok = false, auth = auth, parcels = emptyList(), needsRelogin = true,
+                            message = "账号已变更，请重新选择账号或登录。",
+                        ) to 0
+                    }
+                    if (out.auth.hasLogin && (fromLogin || out.ok)) {
+                        val now = System.currentTimeMillis()
                         db.upsertCredential(
-                            Apps.DOUYIN,
-                            out.auth.uid,
-                            DouyinCredential.snapshot(out.auth.cookies),
-                            DouyinCredential.KIND_DOUYIN_COOKIE,
-                            now,
+                            Apps.DOUYIN, out.auth.uid, DouyinCredential.snapshot(out.auth.cookies),
+                            DouyinCredential.KIND_DOUYIN_COOKIE, now,
                         )
                         db.upsertAccount(Apps.DOUYIN, out.auth.uid, out.auth.label, "", now)
-                        lastSyncedUid[0] = out.auth.uid
                     }
-                    if (out.parcels.isNotEmpty()) {
-                        count = runCatching { db.upsertParcels(out.parcels) }.getOrDefault(0)
-                    }
-                    IngestHandler.notifyDataChanged(app)
-                    AutoFetch.onCredentialCaptured(app)
+                    val count = if (out.ok && out.parcels.isNotEmpty()) db.upsertParcels(out.parcels) else 0
+                    if (out.ok || fromLogin) IngestHandler.notifyDataChanged(app)
+                    out to count
                 }
-                out to count
-            }
-            busy = false
-            if (outcome == null) {
-                resultText = "同步异常，请稍后点击「立即同步」重试。"
-                resultTone = Tone.DANGER
-            } else {
-                currentUid = outcome.auth.uid
-                authLabel = outcome.auth.label
-                loggedIn = outcome.auth.hasLogin
-                if (outcome.auth.hasLogin) {
-                    showLoginWeb = false
-                    web.stopLoading()
-                }
-                resultText = buildString {
-                    append("账号：").append(outcome.auth.label).append("\n")
-                    append(outcome.message)
-                    if (written > 0) append("\n已写入本地数据库：").append(written).append(" 条")
-                }
+                active = outcome.auth
+                loginExpired = outcome.needsRelogin
+                resultText = outcome.message
                 resultTone = if (outcome.ok) Tone.SUCCESS else Tone.DANGER
                 if (written > 0) {
-                    Toast.makeText(context, "已自动同步 $written 条抖音商城包裹", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(context, "已同步 $written 条抖音商城包裹", Toast.LENGTH_SHORT).show()
+                }
+                reloadAccounts()
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                resultText = "同步未完成，请稍后重试。"
+                resultTone = Tone.DANGER
+            } finally {
+                busy = false
+            }
+        }
+    }
+
+    fun checkLogin() {
+        if (!showLoginWeb || busy || refreshingAll) return
+        val auth = DouyinAuth.from(DouyinCookies.collect(loginManager))
+        if (auth.hasLogin) syncAccountNow(auth, fromLogin = true)
+    }
+
+    fun openLoginPage(reset: Boolean = false) {
+        if (busy || refreshingAll) return
+        active = null
+        loginExpired = false
+        showLoginWeb = false
+        web.stopLoading()
+        fun load() {
+            showLoginWeb = true
+            resultText = "请在此页登录抖音商城。登录成功后自动同步，已保存账号可直接切换。"
+            resultTone = Tone.NEUTRAL
+            web.loadUrl(DY_LOGIN_URL)
+        }
+        if (reset && isolated) {
+            // Clear only this profile. Never clear the shared WebView jar on older devices.
+            busy = true
+            loginManager.removeAllCookies {
+                scope.launch {
+                    loginManager.flush()
+                    busy = false
+                    load()
                 }
             }
-            reloadAccounts()
-        }
-    }
-
-    fun refreshSessionStatus(autoSyncIfNew: Boolean) {
-        val cookies = DouyinCookies.collect()
-        val auth = DouyinAuth.from(cookies, currentUid, authLabel)
-        loggedIn = auth.hasLogin
-        if (auth.hasLogin) {
-            if (authLabel.isEmpty()) authLabel = auth.label
-            if (currentUid.isEmpty()) currentUid = auth.uid
-        } else {
-            authLabel = ""
-            currentUid = ""
-        }
-        cookieSummary = DouyinCookies.summary(cookies)
-        if (autoSyncIfNew && auth.hasLogin && lastSyncedUid[0] != auth.uid) {
-            lastSyncedUid[0] = auth.uid
-            showLoginWeb = false
-            syncAccountNow(auth, "已检测到抖音登录态")
-        }
-        reloadAccounts()
-    }
-
-    fun openLoginPage() {
-        showLoginWeb = true
-        web.loadUrl(DY_LOGIN_URL)
-    }
-
-    fun clearLogin() {
-        DouyinCredential.clear {
-            scope.launch {
-                lastSyncedUid[0] = null
-                loggedIn = false
-                authLabel = ""
-                currentUid = ""
-                openLoginPage()
-                resultText = "已清除当前 WebView 登录态（已保存的账号快照不受影响）。"
-                resultTone = Tone.NEUTRAL
-                refreshSessionStatus(autoSyncIfNew = false)
-            }
-        }
-    }
-
-    fun switchToNewLogin() {
-        DouyinCredential.clear {
-            scope.launch {
-                lastSyncedUid[0] = null
-                loggedIn = false
-                authLabel = ""
-                currentUid = ""
-                openLoginPage()
-                resultText = "已清空当前登录态，请在上方登录另一个抖音账号；登录成功后自动保存并同步。"
-                resultTone = Tone.NEUTRAL
-                refreshSessionStatus(autoSyncIfNew = false)
-            }
-        }
+        } else load()
     }
 
     fun switchToAccount(row: CredentialRow) {
-        val cookies = DouyinCredential.parse(row.token)
-        if (cookies.isEmpty()) {
-            resultText = "该账号快照为空，无法切换。"
+        if (busy || refreshingAll) return
+        val auth = DouyinCredential.savedAccount(row)
+        if (auth != null) {
+            syncAccountNow(auth)
+        } else {
+            resultText = "账号信息不完整，请重新登录或选择其他已保存账号。"
             resultTone = Tone.DANGER
-            return
-        }
-        lastSyncedUid[0] = row.uid
-        currentUid = row.uid
-        authLabel = row.label.ifEmpty { row.uid }
-        showLoginWeb = false
-        DouyinCredential.replaceAll(cookies) {
-            scope.launch {
-                refreshSessionStatus(autoSyncIfNew = false)
-                syncAccountNow(DouyinAuth.from(cookies, row.uid, row.label), "已切换到 ${row.label.ifEmpty { row.uid }}")
-            }
         }
     }
 
     fun deleteAccount(row: CredentialRow) {
+        if (busy || refreshingAll) return
+        busy = true
         scope.launch {
             val err = withContext(Dispatchers.IO) {
                 runCatching {
@@ -347,7 +313,12 @@ private fun DouyinStandaloneScreen(app: Context, onBack: () -> Unit) {
                     null
                 }.exceptionOrNull()?.let { it.message ?: it.javaClass.simpleName }
             }
-            if (lastSyncedUid[0] == row.uid) lastSyncedUid[0] = null
+            busy = false
+            if (err == null && currentUid == row.uid) {
+                active = null
+                loginExpired = false
+                if (isolated) loginManager.removeAllCookies(null)
+            }
             if (err != null) {
                 resultText = "删除失败：$err"
                 resultTone = Tone.DANGER
@@ -359,69 +330,68 @@ private fun DouyinStandaloneScreen(app: Context, onBack: () -> Unit) {
         }
     }
 
+    data class AccountResult(val row: CredentialRow, val error: String? = null, val relogin: Boolean = false)
+
     fun refreshAllAccounts() {
-        if (refreshingAll) return
+        if (busy || refreshingAll || accounts.isEmpty()) return
         val rows = accounts
-        if (rows.isEmpty()) {
-            resultText = "没有已保存的抖音账号。"
-            resultTone = Tone.DANGER
-            return
-        }
         refreshingAll = true
-        resultText = "正在后台刷新 ${rows.size} 个抖音账号的快递物流…"
+        resultText = "正在刷新 ${rows.size} 个抖音商城账号…"
         resultTone = Tone.NEUTRAL
         scope.launch {
-            val (lines, totalWritten) = withContext(Dispatchers.IO) {
-                val outLines = ArrayList<String>()
-                var total = 0
-                val db = PickupDb.get(app)
-                for (row in rows) {
-                    val cookies = DouyinCredential.parse(row.token)
-                    val auth = DouyinAuth.from(cookies, row.uid, row.label)
-                    val res = runCatching { DouyinFetcher.fetch(auth) }.getOrNull()
-                    if (res == null) {
-                        outLines.add("${auth.label}：请求异常")
-                        continue
-                    }
-                    var w = 0
-                    if (res.parcels.isNotEmpty()) {
-                        w = runCatching { db.upsertParcels(res.parcels) }.getOrDefault(0)
-                        total += w
-                    }
-                    outLines.add("${res.auth.label}：${res.message}（写入 $w 条）")
+            try {
+                val results = withContext(Dispatchers.IO) {
+                    val db = PickupDb.get(app)
+                    rows.map { row ->
+                        val auth = DouyinCredential.savedAccount(row)
+                        val out = auth?.let { runCatching { DouyinFetcher.fetch(it) }.getOrNull() }
+                        when {
+                            auth == null -> AccountResult(row, "登录信息不完整，请重新登录", true)
+                            out == null -> AccountResult(row, "请求未完成，请稍后重试")
+                            out.auth.uid != row.uid || out.needsRelogin -> AccountResult(row, "请重新登录", true)
+                            !out.ok -> AccountResult(row, out.message)
+                            db.credentials(Apps.DOUYIN).none { it.uid == row.uid } -> AccountResult(row, "账号已移除", true)
+                            else -> {
+                                if (out.parcels.isNotEmpty()) db.upsertParcels(out.parcels)
+                                AccountResult(row)
+                            }
+                        }
+                    }.also { IngestHandler.notifyDataChanged(app) }
                 }
-                if (total > 0) IngestHandler.notifyDataChanged(app)
-                outLines to total
+                val failures = results.filter { it.error != null }
+                results.firstOrNull { it.row.uid == currentUid }?.let {
+                    if (it.error == null || it.relogin) loginExpired = it.relogin
+                }
+                resultText = buildString {
+                    append("已同步 ${rows.size - failures.size} / ${rows.size} 个抖音商城账号")
+                    for ((row, error) in failures) append("\n${row.label.ifBlank { "抖音账号" }} · $error")
+                }
+                resultTone = if (failures.isEmpty()) Tone.SUCCESS else Tone.DANGER
+                reloadAccounts()
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                resultText = "刷新未完成，请稍后重试。"
+                resultTone = Tone.DANGER
+            } finally {
+                refreshingAll = false
             }
-            refreshingAll = false
-            resultText = buildString {
-                append("后台刷新完成（${rows.size} 个账号）：\n")
-                lines.forEach { append("· ").append(it).append("\n") }
-                append("共写入 $totalWritten 条。")
-            }
-            resultTone = if (totalWritten > 0) Tone.SUCCESS else Tone.INFO
-            reloadAccounts()
         }
     }
 
-    // Background 1s cookie watcher while not yet logged in so AJAX login on login_page
-    // saves credentials & kicks off automatic order/logistics sync immediately.
-    LaunchedEffect(loggedIn) {
-        if (!loggedIn) {
-            while (!loggedIn) {
-                delay(1000L)
-                val cookies = DouyinCookies.collect()
-                val auth = DouyinAuth.from(cookies)
-                if (auth.hasLogin) {
-                    refreshSessionStatus(autoSyncIfNew = true)
-                    break
-                }
+    val owner = LocalLifecycleOwner.current
+    LaunchedEffect(owner, showLoginWeb, busy, refreshingAll) {
+        if (!showLoginWeb || busy || refreshingAll) return@LaunchedEffect
+        owner.lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            while (showLoginWeb) {
+                delay(1_000L)
+                checkLogin()
             }
         }
     }
 
     DisposableEffect(web) {
-        val cm = CookieManager.getInstance()
+        val cm = loginManager
         cm.setAcceptCookie(true)
         cm.setAcceptThirdPartyCookies(web, true)
         web.setOnTouchListener { v, event ->
@@ -443,60 +413,27 @@ private fun DouyinStandaloneScreen(app: Context, onBack: () -> Unit) {
             displayZoomControls = false
             javaScriptCanOpenWindowsAutomatically = true
             setSupportMultipleWindows(false)
-            allowContentAccess = true
-            mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+            allowContentAccess = false
+            allowFileAccess = false
+            mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
             cacheMode = WebSettings.LOAD_DEFAULT
             userAgentString = DY_MOBILE_UA
         }
-        H5ResponseBridge.attach(
-            web = web,
-            onJsonResponse = { _, body ->
-                if (body.contains("user_id") || body.contains("session") || body.contains("order_id") || body.contains("tracking")) {
-                    cm.flush()
-                    web.post { refreshSessionStatus(autoSyncIfNew = true) }
-                }
-            },
-        )
-        web.webChromeClient = object : WebChromeClient() {
-            override fun onConsoleMessage(cm: ConsoleMessage?): Boolean {
-                val msg = cm?.message().orEmpty()
-                if (msg.startsWith("__PD_DY_RECT__")) {
-                    Log.d(DY_LOG_TAG, msg)
-                }
-                return super.onConsoleMessage(cm)
-            }
-
-            override fun onJsAlert(view: WebView?, url: String?, message: String?, result: JsResult?): Boolean {
-                result?.confirm()
-                return true
-            }
-
-            override fun onJsConfirm(view: WebView?, url: String?, message: String?, result: JsResult?): Boolean {
-                result?.confirm()
-                return true
-            }
-        }
+        web.webChromeClient = WebChromeClient()
         web.webViewClient = object : WebViewClient() {
-            override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
-                val url = request?.url?.toString() ?: return false
-                val http = url.startsWith("http://", true) || url.startsWith("https://", true)
-                if (!http) {
-                    Log.d(DY_LOG_TAG, "blocked non-http scheme: ${url.take(60)}")
-                    return true
-                }
-                return false
-            }
+            override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean =
+                !request?.url?.scheme.equals("https", ignoreCase = true)
 
             override fun onPageFinished(view: WebView?, url: String?) {
                 super.onPageFinished(view, url)
                 cm.flush()
-                H5ResponseBridge.inject(view)
+                if (!showLoginWeb || url == "about:blank") return
                 if (url != null && url.contains("douyin.com/login_page")) {
                     view?.evaluateJavascript(DY_LAYOUT_POLISH_JS, null)
                     view?.postDelayed({ view.evaluateJavascript(DY_LAYOUT_POLISH_JS, null) }, 500L)
                     view?.postDelayed({ view.evaluateJavascript(DY_LAYOUT_POLISH_JS, null) }, 1400L)
                 }
-                refreshSessionStatus(autoSyncIfNew = true)
+                checkLogin()
             }
         }
         onDispose {
@@ -508,54 +445,47 @@ private fun DouyinStandaloneScreen(app: Context, onBack: () -> Unit) {
     }
 
     LaunchedEffect(web) {
-        val savedRows = withContext(Dispatchers.IO) {
+        val rows = withContext(Dispatchers.IO) {
             runCatching { PickupDb.get(app).credentials(Apps.DOUYIN) }.getOrDefault(emptyList())
         }
-        accounts = savedRows
-        if (savedRows.isNotEmpty()) {
-            val first = savedRows.first()
-            currentUid = first.uid
-            authLabel = first.label.ifEmpty { first.uid }
-            lastSyncedUid[0] = first.uid
-            showLoginWeb = false
-            val firstCookies = DouyinCredential.parse(first.token)
-            if (firstCookies.isNotEmpty()) {
-                DouyinCredential.apply(firstCookies)
-            }
-            refreshSessionStatus(autoSyncIfNew = false)
-            val auth = DouyinAuth.from(firstCookies, first.uid, first.label)
-            if (auth.hasLogin) syncAccountNow(auth, "已连接抖音账号")
-        } else {
-            openLoginPage()
-            refreshSessionStatus(autoSyncIfNew = false)
+        withContext(Dispatchers.Main.immediate) {
+            accounts = rows
+            busy = false
+            val saved = DouyinCredential.firstAvailable(rows)
+            if (saved != null) syncAccountNow(saved) else openLoginPage(reset = true)
         }
     }
 
     StandalonePage(
         title = "内置直取 · 抖音商城",
-        subtitle = if (loggedIn) "已登录：$authLabel" else "尚未登录",
+        subtitle = when {
+            loginExpired -> "需要重新登录"
+            loggedIn -> "当前账号 · $authLabel"
+            else -> "抖音商城网页登录"
+        },
         onBack = onBack,
         trailing = {
-            RowAction(label = "清除登录", color = c.inkSoft, onClick = { clearLogin() })
+            if (isolated && !busy && !refreshingAll) {
+                RowAction(label = "清除网页登录", color = c.inkSoft, onClick = { openLoginPage(reset = true) })
+            }
         },
     ) {
         item(key = "session") {
-            StandaloneCard(modifier = Modifier.padding(top = 4.dp), title = "登录态") {
-                Notice(
-                    text = if (loggedIn) "已检测到抖音登录态：$authLabel（后台自动同步已开启）" else "尚未检测到抖音登录态（请在下方完成登录）",
-                    tone = if (loggedIn) Tone.SUCCESS else Tone.NEUTRAL,
-                )
-                Spacer(Modifier.height(10.dp))
-                Text(
-                    text = "关键 cookie：${cookieSummary.ifEmpty { "—" }}",
-                    style = Type.monoSmall,
-                    color = c.inkSoft,
-                )
+            StandaloneCard(modifier = Modifier.padding(top = 4.dp), title = "同步状态") {
+                Notice(text = resultText, tone = resultTone)
+                if (!showLoginWeb && !busy && !refreshingAll && !loggedIn) {
+                    Spacer(Modifier.height(10.dp))
+                    ActionButton(
+                        label = if (loginExpired) "重新登录抖音商城" else "登录抖音商城",
+                        onClick = { openLoginPage(reset = true) },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
             }
         }
 
         item(key = "web") {
-            if (!loggedIn || showLoginWeb) {
+            if (showLoginWeb) {
                 StandaloneCard(
                     modifier = Modifier.padding(top = 12.dp),
                     title = "抖音账号登录",
@@ -578,27 +508,10 @@ private fun DouyinStandaloneScreen(app: Context, onBack: () -> Unit) {
                     )
                     Spacer(Modifier.height(8.dp))
                     Text(
-                        text = "支持手机验证码与密码登录（框内可自由滑动与缩放）；登录成功后自动保存凭证并在后台自动拉取抖音商城快递与取件码。",
+                        text = if (isolated) "此登录页与淘宝、拼多多分开。登录成功后自动同步，之后可复用已保存账号。"
+                            else "当前系统 WebView 不支持独立登录。换号时请在网页内切换账号，或更新系统 WebView。",
                         style = Type.caption,
                         color = c.inkFaint,
-                    )
-                }
-            } else {
-                StandaloneCard(
-                    modifier = Modifier.padding(top = 12.dp),
-                    title = "后台自动同步",
-                    trailing = {
-                        RowAction(
-                            label = "重新登录",
-                            color = c.inkSoft,
-                            onClick = { openLoginPage() },
-                        )
-                    },
-                ) {
-                    Text(
-                        text = "已使用「$authLabel」的登录态开启后台自动同步，系统会在后台及下拉刷新时自动获取最新抖音商城快递物流与取件码，无需打开网页手动抓取。",
-                        style = Type.meta,
-                        color = c.inkSoft,
                     )
                 }
             }
@@ -625,8 +538,9 @@ private fun DouyinStandaloneScreen(app: Context, onBack: () -> Unit) {
                         DouyinAccountRow(
                             row = row,
                             isCurrent = currentUid.isNotEmpty() && row.uid == currentUid,
+                            enabled = !busy && !refreshingAll,
                             onSwitch = { switchToAccount(row) },
-                            onDelete = { pendingDelete = row },
+                            onDelete = { if (!busy && !refreshingAll) pendingDelete = row },
                         )
                     }
                 }
@@ -643,8 +557,9 @@ private fun DouyinStandaloneScreen(app: Context, onBack: () -> Unit) {
             ) {
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     ActionButton(
-                        label = "切换账号",
-                        onClick = { switchToNewLogin() },
+                        label = "登录其他账号",
+                        onClick = { openLoginPage(reset = true) },
+                        enabled = !busy && !refreshingAll,
                         primary = false,
                         modifier = Modifier.weight(1f),
                     )
@@ -652,36 +567,19 @@ private fun DouyinStandaloneScreen(app: Context, onBack: () -> Unit) {
                         label = if (refreshingAll) "刷新中…" else "刷新全部账号",
                         onClick = { refreshAllAccounts() },
                         primary = false,
-                        enabled = !refreshingAll,
+                        enabled = !busy && !refreshingAll && accounts.isNotEmpty(),
                         modifier = Modifier.weight(1f),
                     )
                 }
                 ActionButton(
-                    label = if (busy) "正在后台同步…" else "立即同步抖音商城快递",
-                    onClick = {
-                        val auth = DouyinAuth.from(DouyinCookies.collect(), currentUid, authLabel)
-                        if (auth.hasLogin) {
-                            syncAccountNow(auth, "手动触发")
-                        } else {
-                            resultText = "尚未检测到登录态，请先在上方完成抖音登录。"
-                            resultTone = Tone.DANGER
-                        }
-                    },
-                    enabled = !busy,
+                    label = if (busy) "正在处理…" else "立即同步抖音商城快递",
+                    onClick = { active?.let { syncAccountNow(it) } },
+                    enabled = loggedIn && !busy && !refreshingAll,
                     modifier = Modifier.fillMaxWidth(),
                 )
             }
         }
 
-        item(key = "result") {
-            StandaloneCard(modifier = Modifier.padding(top = 12.dp), title = "同步状态") {
-                Text(
-                    text = resultText,
-                    style = Type.monoSmall,
-                    color = if (resultTone == Tone.DANGER) c.danger else c.inkSoft,
-                )
-            }
-        }
     }
 
     pendingDelete?.let { row ->
@@ -703,6 +601,7 @@ private fun DouyinStandaloneScreen(app: Context, onBack: () -> Unit) {
 private fun DouyinAccountRow(
     row: CredentialRow,
     isCurrent: Boolean,
+    enabled: Boolean,
     onSwitch: () -> Unit,
     onDelete: () -> Unit,
 ) {
@@ -726,7 +625,7 @@ private fun DouyinAccountRow(
             }
             Spacer(Modifier.height(3.dp))
             Text(
-                text = "${DouyinCredential.count(row.token)} 个 cookie · 更新 ${fmt.format(Date(row.updatedAt))}",
+                text = "更新于 ${fmt.format(Date(row.updatedAt))}",
                 style = Type.caption,
                 color = c.inkFaint,
                 maxLines = 1,
@@ -734,8 +633,8 @@ private fun DouyinAccountRow(
             )
         }
         Spacer(Modifier.width(8.dp))
-        RowAction(label = "切换", color = c.accent, onClick = onSwitch)
+        RowAction(label = "切换", color = c.accent, onClick = onSwitch, enabled = enabled)
         Spacer(Modifier.width(6.dp))
-        RowAction(label = "删除", color = c.danger, onClick = onDelete)
+        RowAction(label = "删除", color = c.danger, onClick = onDelete, enabled = enabled)
     }
 }

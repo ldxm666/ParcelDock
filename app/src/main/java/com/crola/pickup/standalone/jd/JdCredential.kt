@@ -44,9 +44,12 @@ object JdCredential {
 
     fun count(token: String?): Int = parse(token).size
 
-    fun apply(cookies: Map<String, String>) {
+    /**
+     * Writes [cookies] into [manager] across every JD / JD Express host we read.
+     * [manager] defaults to the shared jar so existing callers keep working unchanged.
+     */
+    fun apply(cookies: Map<String, String>, manager: CookieManager = CookieManager.getInstance()) {
         if (cookies.isEmpty()) return
-        val manager = CookieManager.getInstance()
         for (url in JdCookies.COOKIE_URLS) {
             val domainAttr = when {
                 url.contains(".jdl.com") -> "; Domain=.jdl.com; Path=/"
@@ -63,16 +66,20 @@ object JdCredential {
         manager.flush()
     }
 
-    fun replaceAll(cookies: Map<String, String>, onDone: () -> Unit = {}) {
-        val manager = CookieManager.getInstance()
+    /** Clears [manager]'s whole jar, writes [cookies], flushes, then invokes [onDone]. */
+    fun replaceAll(
+        cookies: Map<String, String>,
+        manager: CookieManager = CookieManager.getInstance(),
+        onDone: () -> Unit = {},
+    ) {
         manager.removeAllCookies {
-            apply(cookies)
+            apply(cookies, manager)
             onDone()
         }
     }
 
-    fun clear(onDone: () -> Unit = {}) {
-        val manager = CookieManager.getInstance()
+    /** Clears [manager]'s whole jar (async) and flushes. */
+    fun clear(manager: CookieManager = CookieManager.getInstance(), onDone: () -> Unit = {}) {
         manager.removeAllCookies {
             manager.flush()
             onDone()

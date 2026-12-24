@@ -84,12 +84,10 @@ data class DouyinAuth(
     }
 }
 
-/** Reads the WebView cookie jar across Douyin & Douyin Mall H5 hosts. Only cookie names are shown. */
+/** Only the login view created by ParcelDock supplies this manager. */
 object DouyinCookies {
 
-    private val SESSION_KEYS = listOf("sessionid", "sid_tt", "uid_tt", "sessionid_ss", "passport_csrf_token", "odin_tt")
-
-    val COOKIE_URLS = listOf(
+    private val COOKIE_URLS = listOf(
         "https://www.douyin.com/",
         "https://sso.douyin.com/",
         "https://m.douyin.com/",
@@ -99,8 +97,7 @@ object DouyinCookies {
         "https://ecom.snssdk.com/",
     )
 
-    fun collect(): Map<String, String> {
-        val manager = CookieManager.getInstance()
+    fun collect(manager: CookieManager): Map<String, String> {
         val out = LinkedHashMap<String, String>()
         for (url in COOKIE_URLS) {
             val raw = try {
@@ -118,11 +115,4 @@ object DouyinCookies {
         }
         return out
     }
-
-    /** Key cookie presence indicators (names only, never values). */
-    fun summary(cookies: Map<String, String>): String =
-        SESSION_KEYS.map { key ->
-            val mark = if (cookies[key].isNullOrEmpty()) "x" else "ok"
-            "$key=$mark"
-        }.joinToString(" ")
 }

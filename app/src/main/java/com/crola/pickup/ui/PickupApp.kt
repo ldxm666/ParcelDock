@@ -118,7 +118,8 @@ fun PickupApp(
     LaunchedEffect(pendingParcelKey, controller.parcelUis) {
         val key = pendingParcelKey
         if (!key.isNullOrEmpty() && controller.parcelUis.isNotEmpty()) {
-            val match = controller.parcelUis.firstOrNull { it.key == key }
+            val match = controller.defaultAllUis.firstOrNull { it.key == key }
+                ?: controller.parcelUis.firstOrNull { it.key == key }
             if (match != null) {
                 tab = AppTab.Pickup
                 lastDetail = match
@@ -180,7 +181,10 @@ fun PickupApp(
                 slideOutHorizontally(tween(Motion.quick, easing = Motion.Exit)) { it / 5 },
         ) {
             val base = activeDetail ?: lastDetail
-            val shown = base?.let { cur -> controller.parcelUis.firstOrNull { it.key == cur.key } ?: cur }
+            val shown = base?.let { cur ->
+                val rows = if (controller.selectedUid == null) controller.defaultAllUis else controller.parcelUis
+                rows.firstOrNull { it.key == cur.key } ?: controller.parcelUis.firstOrNull { it.key == cur.key } ?: cur
+            }
             if (shown != null) {
                 DetailScreen(
                     item = shown,
@@ -248,6 +252,7 @@ private fun TabScaffold(
             ) {
                 HomeScreen(
                     controller = controller,
+                    active = isPickup && !obscured,
                     onOpenParcel = onOpenParcel,
                     onOpenSettings = onOpenSettings,
                     bottomReserve = BottomBarReserve,

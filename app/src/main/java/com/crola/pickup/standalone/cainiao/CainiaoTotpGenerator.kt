@@ -1,7 +1,7 @@
 package com.crola.pickup.standalone.cainiao
 
-import android.util.Base64
 import org.json.JSONObject
+import java.util.Base64
 import java.util.Locale
 import javax.crypto.Mac
 import javax.crypto.spec.SecretKeySpec
@@ -9,9 +9,14 @@ import javax.crypto.spec.SecretKeySpec
 /**
  * Pure local implementation of Cainiao's offline TOTP station identity-code algorithm.
  *
- * When an offline seed (`finalKeyStr` + `userIndex` + `period` + `digits` + `codeType`) has
- * been cached from `native.identitycode.get[.cn]`, this generates valid 20-char `CS8...`
- * barcodes completely locally with zero network and zero background Cainiao process.
+ * Verified against `com.cainiao.wireless.identity_code.service.IdentityCodeService` (v8.11.1207):
+ *  - When Cainiao requests `mtop.cainiao.nbpickup.native.identitycode.get.cn`, it sends a random
+ *    request parameter `codeType` in `{"A","B","C","D","E","F"}`.
+ *  - The server binds `finalKeyStr` to that requested `codeType` slot and does NOT echo `codeType`
+ *    in the JSON response (`IdentityResponseData`).
+ *  - Therefore [OfflineSeed.codeTypeVerified] MUST be true (captured from the request, `IdentityBean`,
+ *    or an explicit broker call) before a seed is allowed to mint station barcodes. Legacy unverified
+ *    seeds are ignored rather than emitting a mismatched `CS8...B` / `CS8...F` code.
  */
 object CainiaoTotpGenerator {
 
@@ -26,6 +31,7 @@ object CainiaoTotpGenerator {
         val digits: Int = 6,
         val codeType: String = "B",
         val expireAtMs: Long = 0L,
+        val codeTypeVerified: Boolean = false,
     ) {
         fun isValid(nowMs: Long = System.currentTimeMillis()): Boolean {
             if (userIndex <= 0L || secret.isBlank() || periodSec <= 0L) return false
@@ -35,6 +41,10 @@ object CainiaoTotpGenerator {
             return true
         }
 
+        /** True only when the seed is valid AND its `codeType` slot (A..F) was actually verified. */
+        fun isStationUsable(nowMs: Long = System.currentTimeMillis()): Boolean =
+            codeTypeVerified && isValid(nowMs)
+
         fun toJson(): String = JSONObject().apply {
             put("userIndex", userIndex)
             put("secret", secret)
@@ -42,28 +52,47 @@ object CainiaoTotpGenerator {
             put("digits", digits)
             put("codeType", codeType)
             put("expireAtMs", expireAtMs)
+            put("codeTypeVerified", codeTypeVerified)
         }.toString()
 
         companion object {
+            fun normalizeCodeType(raw: String?): String? {
+                val c = raw?.trim()?.uppercase(Locale.ROOT) ?: return null
+                return if (c.length == 1 && c[0] in 'A'..'Z') c else null
+            }
+
             fun fromJson(raw: String?): OfflineSeed? {
                 if (raw.isNullOrBlank()) return null
                 return try {
                     val o = JSONObject(raw)
+                    val codeType = normalizeCodeType(o.optString("codeType", "")) ?: "B"
                     OfflineSeed(
                         userIndex = o.optLong("userIndex", 0L),
                         secret = o.optString("secret", "").trim(),
                         periodSec = o.optLong("periodSec", 600L).coerceAtLeast(30L),
                         digits = o.optInt("digits", 6),
-                        codeType = o.optString("codeType", "B").trim().uppercase(Locale.ROOT).take(1).ifEmpty { "B" },
+                        codeType = codeType,
                         expireAtMs = o.optLong("expireAtMs", 0L),
+                        codeTypeVerified = o.optBoolean("codeTypeVerified", false),
                     ).takeIf { it.userIndex > 0L && it.secret.isNotEmpty() }
                 } catch (_: Throwable) {
                     null
                 }
             }
 
-            /** Parses a seed from `mtop.cainiao.nbpickup.native.identitycode.get[.cn]` model JSON. */
-            fun fromApiModel(model: JSONObject?, nowMs: Long = System.currentTimeMillis()): OfflineSeed? {
+            /**
+             * Parses a seed from `mtop.cainiao.nbpickup.native.identitycode.get[.cn]` model JSON
+             * or an in-process `IdentityBean`.
+             *
+             * [explicitCodeType] is the exact `codeType` ("A".."F") sent in the MTOP request or
+             * attached to `IdentityBean`. When neither [explicitCodeType] nor `model.codeType` is
+             * present, [codeTypeVerified] stays `false` so ParcelDock refuses to guess.
+             */
+            fun fromApiModel(
+                model: JSONObject?,
+                nowMs: Long = System.currentTimeMillis(),
+                explicitCodeType: String? = null,
+            ): OfflineSeed? {
                 if (model == null) return null
                 val secret = model.optString("finalKeyStr", "").trim()
                 val userIndex = model.optString("userIndex", "").trim().toLongOrNull()
@@ -75,8 +104,9 @@ object CainiaoTotpGenerator {
                 val digits = model.optInt("totpTokenDigits", 6).let {
                     if (it in 4..8) it else 6
                 }
-                val codeType = model.optString("codeType", "B").trim().uppercase(Locale.ROOT).take(1)
-                    .takeIf { it.length == 1 && it[0] in 'A'..'Z' } ?: "B"
+                val verifiedCodeType = normalizeCodeType(explicitCodeType)
+                    ?: normalizeCodeType(model.optString("codeType", ""))
+                val codeType = verifiedCodeType ?: "B"
                 val expireRaw = model.optString("expireTime", "").trim().toLongOrNull()
                     ?: model.optLong("expireTime", 0L)
                 val expireAtMs = when {
@@ -92,6 +122,7 @@ object CainiaoTotpGenerator {
                     digits = digits,
                     codeType = codeType,
                     expireAtMs = expireAtMs,
+                    codeTypeVerified = verifiedCodeType != null,
                 )
             }
         }
@@ -127,7 +158,7 @@ object CainiaoTotpGenerator {
     }
 
     private fun calculateTotp(secretBase64: String, timeStep: Long, digits: Int): Int {
-        val keyBytes = Base64.decode(secretBase64, Base64.DEFAULT)
+        val keyBytes = Base64.getMimeDecoder().decode(secretBase64)
         // Exact layout from Cainiao IdentityCodeService: indices 7..1 populated, index 0 remains 0x00.
         val timeBytes = ByteArray(8)
         var t = timeStep

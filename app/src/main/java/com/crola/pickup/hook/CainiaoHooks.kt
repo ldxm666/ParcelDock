@@ -5,7 +5,9 @@ import com.crola.pickup.PickupModule
 import com.crola.pickup.core.Capture
 import com.crola.pickup.core.StoreClient
 import com.crola.pickup.model.AccountInfo
+import com.crola.pickup.model.CainiaoStationCode
 import com.crola.pickup.model.IngestPayload
+import com.crola.pickup.standalone.cainiao.CainiaoTotpGenerator
 import io.github.libxposed.api.XposedInterface
 import io.github.libxposed.api.XposedModule
 import org.json.JSONObject
@@ -35,6 +37,7 @@ object CainiaoHooks {
         done += hookMtop(module, cl)
         done += hookMtopRequest(module, cl)
         done += hookMtopRequestData(module, cl)
+        done += hookIdentityCodeService(module, cl)
         done += hookFastjson(module, cl)
         done += hookAccount(module, cl)
         ensureBroker(module, cl)
@@ -49,6 +52,11 @@ object CainiaoHooks {
     private const val BROKER_RESULT_KEY = "cainiao_mtop_result"
     private val brokerDone = java.util.concurrent.atomic.AtomicBoolean(false)
     @Volatile private var appCl: ClassLoader? = null
+
+    /** Last identity payload forwarded to the store, plus when: absorbs repeat reads of one response. */
+    private val lastIdentitySig = java.util.concurrent.atomic.AtomicReference("")
+    private val lastIdentityAt = java.util.concurrent.atomic.AtomicLong(0L)
+    private const val IDENTITY_DEDUPE_MS = 20_000L
 
     /**
      * In-app MTOP broker: the module app broadcasts a request and this Cainiao-process
@@ -90,30 +98,19 @@ object CainiaoHooks {
                     val data = intent.getStringExtra("data") ?: "{}"
                     val version = intent.getStringExtra("v") ?: "1.0"
                     val needSession = intent.getBooleanExtra("needSession", true)
-                    module.log(Log.INFO, TAG, "cn broker recv id=$id api=$api dataLen=${data.length}")
+                    module.log(Log.INFO, TAG, "cn broker request received")
                     Thread {
                         val result = try {
                             brokerCall(c.applicationContext, api, version, data, needSession, appCl)
                         } catch (t: Throwable) {
                             "error=${t.javaClass.simpleName}:${t.message}"
                         }
-                        val safeSummary = result.substringBefore(" data=")
-                        module.log(Log.INFO, TAG, "cn broker result id=$id $safeSummary")
+                        module.log(Log.INFO, TAG, "cn broker request finished")
                         StoreClient.pushConfigValue(BROKER_RESULT_KEY, "$id|$result")
                     }.start()
                 }
             }
-            try {
-                val m = android.content.Context::class.java.getMethod(
-                    "registerReceiver",
-                    android.content.BroadcastReceiver::class.java,
-                    android.content.IntentFilter::class.java,
-                    Int::class.javaPrimitiveType,
-                )
-                m.invoke(ctx, receiver, filter, 2) // RECEIVER_EXPORTED
-            } catch (t: Throwable) {
-                ctx.registerReceiver(receiver, filter)
-            }
+            StoreClient.registerModuleReceiver(ctx, receiver, filter)
             brokerDone.set(true)
             module.log(Log.INFO, TAG, "cn broker registered pkg=${ctx.packageName}")
         } catch (t: Throwable) {
@@ -152,7 +149,7 @@ object CainiaoHooks {
         }
         if (resp == null) {
             how = "mtop"
-            val builder = findBuild(mtopCls, reqCls, mtop, req)
+            val builder = findBuild(mtopCls, reqCls, checkNotNull(mtop) { "Mtop unavailable" }, req)
                 ?: throw IllegalStateException("Mtop.build not found")
             resp = builder.javaClass.getMethod("syncRequest").invoke(builder)
         }
@@ -185,8 +182,17 @@ object CainiaoHooks {
     }
 
     /**
-     * Logs the business data (params) of pickup-related MTOP requests for protocol study:
-     * exposes stationId / stationType / mailNo / source / extMap the app itself sends.
+     * Request-side `codeType` ("A".."F") from `mtop.cainiao.nbpickup.native.identitycode.get[.cn]`.
+     * Cainiao picks a random slot A..F on request and the server binds `finalKeyStr` to that slot
+     * without echoing `codeType` in the JSON response.
+     */
+    private val lastOfflineCodeType = java.util.concurrent.atomic.AtomicReference("")
+    private val lastOfflineCodeTypeAt = java.util.concurrent.atomic.AtomicLong(0L)
+    private const val OFFLINE_CODETYPE_WINDOW_MS = 30_000L
+
+    /**
+     * Logs the business data (params) of pickup-related MTOP requests for protocol study and
+     * records the exact requested `codeType` for offline identity-code seed pairing.
      */
     private fun hookMtopRequestData(module: XposedModule, cl: ClassLoader): List<String> {
         val out = ArrayList<String>()
@@ -199,6 +205,18 @@ object CainiaoHooks {
                 try {
                     val self = chain.getThisObject()
                     val api = self?.javaClass?.getMethod("getApiName")?.invoke(self) as? String ?: ""
+                    if (api.contains("native.identitycode.get", ignoreCase = true)) {
+                        val s = r?.toString().orEmpty()
+                        if (s.contains("codeType")) {
+                            val ct = CainiaoTotpGenerator.OfflineSeed.normalizeCodeType(
+                                runCatching { JSONObject(s).optString("codeType", "") }.getOrNull(),
+                            )
+                            if (ct != null) {
+                                lastOfflineCodeType.set(ct)
+                                lastOfflineCodeTypeAt.set(System.currentTimeMillis())
+                            }
+                        }
+                    }
                     if (api.contains("pickup") || api.contains("nbpickup") || api.contains("identitycode")) {
                         val s = r?.toString().orEmpty()
                         if (n.incrementAndGet() <= 40) {
@@ -217,6 +235,77 @@ object CainiaoHooks {
             module.log(Log.WARN, TAG, "mtop data hook skipped: $t")
         }
         return out
+    }
+
+    /**
+     * Hooks Cainiao's in-process `IdentityCodeService` (runtime name `...identity_code.service.a`
+     * in v8.11.1207) where `IdentityBean` holds the authoritative, paired `(finalKeyStr, codeType)`
+     * after `GuoguoIdentityOfflineApi` stamps `identityBean.codeType = requestedCodeType`.
+     * Covers BOTH freshly fetched seeds (`c(IdentityBean)`) and already-persisted SecurityGuard
+     * seeds (`aEp()`).
+     */
+    private fun hookIdentityCodeService(module: XposedModule, cl: ClassLoader): List<String> {
+        val out = ArrayList<String>()
+        val beanCls = try {
+            Class.forName("com.cainiao.wireless.identity_code.entity.IdentityBean", false, cl)
+        } catch (_: Throwable) {
+            return out
+        }
+        val svcCls = listOf(
+            "com.cainiao.wireless.identity_code.service.a",
+            "com.cainiao.wireless.identity_code.service.IdentityCodeService",
+        ).firstNotNullOfOrNull { name ->
+            runCatching { Class.forName(name, false, cl) }.getOrNull()
+        } ?: return out
+
+        try {
+            val saveMethod = svcCls.getDeclaredMethod("c", beanCls)
+            module.hook(saveMethod).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept { chain ->
+                val r = chain.proceed()
+                captureIdentityBean(module, chain.getArg(0))
+                r
+            }
+            out.add("IdentityCodeService.save")
+        } catch (_: Throwable) {
+        }
+        try {
+            val readMethod = svcCls.getDeclaredMethod("aEp")
+            module.hook(readMethod).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept { chain ->
+                val r = chain.proceed()
+                captureIdentityBean(module, r)
+                r
+            }
+            out.add("IdentityCodeService.read")
+        } catch (_: Throwable) {
+        }
+        return out
+    }
+
+    private fun captureIdentityBean(module: XposedModule, bean: Any?) {
+        if (bean == null) return
+        try {
+            val cls = bean.javaClass
+            val certificated = runCatching { cls.getField("certificated").getBoolean(bean) }.getOrDefault(false)
+            val userIndex = runCatching { cls.getField("userIndex").getLong(bean) }.getOrDefault(0L)
+            val finalKeyStr = runCatching { cls.getField("finalKeyStr").get(bean) as? String }.getOrNull().orEmpty().trim()
+            val codeType = CainiaoTotpGenerator.OfflineSeed.normalizeCodeType(
+                runCatching { cls.getField("codeType").get(bean) as? String }.getOrNull(),
+            )
+            val digits = runCatching { cls.getField("totpTokenDigits").getInt(bean) }.getOrDefault(6)
+            val period = runCatching { cls.getField("identityOfflineCodeTotpPeriod").getLong(bean) }.getOrDefault(600L)
+            val expireTime = runCatching { cls.getField("expireTime").getLong(bean) }.getOrDefault(0L)
+            if (!certificated || userIndex <= 0L || finalKeyStr.isEmpty() || codeType == null) return
+            val model = JSONObject().apply {
+                put("userIndex", userIndex)
+                put("finalKeyStr", finalKeyStr)
+                put("codeType", codeType)
+                put("totpTokenDigits", digits)
+                put("identityOfflineCodeTotpPeriod", period)
+                put("expireTime", expireTime)
+            }
+            captureOfflineSeed(module, model, explicitCodeType = codeType)
+        } catch (_: Throwable) {
+        }
     }
 
     private val APP_HEADERS = listOf(
@@ -347,7 +436,7 @@ object CainiaoHooks {
                         val n = seen.incrementAndGet()
                         val parcelish = api != null && listOf("pickup", "package", "express", "parcel", "delivery", "waybill", "logistic").any { api.contains(it) }
                         if (parcelish || n <= 3) {
-                            module.log(Log.INFO, TAG, "mtop api=${api ?: "?"} len=${s.length} head=${s.take(160).replace('\n', ' ')}")
+                            module.log(Log.INFO, TAG, "mtop api=${api ?: "?"} len=${s.length}")
                         }
                         handle(module, "mtop.dataJson", s)
                     }
@@ -361,29 +450,92 @@ object CainiaoHooks {
         return out
     }
 
-    /** Passively captures Cainiao identityCode / offline TOTP seed without logging secrets. */
+    /**
+     * Only forward a displayed code with its expiry, plus the offline TOTP seed that lets
+     * ParcelDock mint that same code itself (see [captureOfflineSeed]). The seed stays on this
+     * device — it is stored in the module's own DB and never leaves it.
+     *
+     * This is the identity code the Cainiao app itself shows at the station, so it is also the
+     * code ParcelDock should display: it is stored bound to the account the app was logged into
+     * when the response arrived (`Login.getUserId`, the same numeric id as the Taobao `unb`
+     * cookie the built-in login stores), and CainiaoOutbound serves this capture ahead of the
+     * Taobao H5 round trip.
+     */
     private fun captureIdentityResponse(module: XposedModule, root: JSONObject?) {
         val model = root?.optJSONObject("model") ?: root ?: return
+        // No bound pickup mobile at the station means the code is not usable there either.
+        if (!model.optBoolean("mobileExists", true)) return
+        // `native.identitycode.get[.cn]` answers with the offline TOTP seed (finalKeyStr /
+        // userIndex / period / digits / codeType) instead of a displayed code. Anchored on the
+        // field names, not on the api string, so a renamed path still gets captured.
+        if (model.has("finalKeyStr") || model.has("userIndex")) captureOfflineSeed(module, model)
         val code = model.optString("identityCode", "").trim()
-        val secret = model.optString("finalKeyStr", "").trim()
-        val userIndex = model.optString("userIndex", "").trim().toLongOrNull() ?: model.optLong("userIndex", 0L)
-        if (code.isEmpty() && (secret.isEmpty() || userIndex <= 0L)) return
-        val payload = JSONObject().apply {
-            if (code.isNotEmpty()) put("identityCode", code)
-            if (model.has("expireTime")) put("expireTime", model.optString("expireTime"))
-            if (secret.isNotEmpty() && userIndex > 0L) {
-                put("finalKeyStr", secret)
-                put("userIndex", userIndex)
-                put("periodSec", model.optLong("identityOfflineCodeTotpPeriod", 600L))
-                put("digits", model.optInt("totpTokenDigits", 6))
-                put("codeType", model.optString("codeType", "B"))
-            }
-        }.toString()
-        StoreClient.ingest(IngestPayload(app = APP, uid = "", cainiaoIdentityJson = payload))
+        if (!CainiaoStationCode.accepts(code, CainiaoStationCode.SOURCE_APP)) return
+        val expire = model.opt("expireTime")?.toString().orEmpty()
+        // Account the Cainiao app is logged into right now. Empty when the login SDK cannot
+        // answer: the capture is still stored, but unbound, so it is never served for a
+        // selected account (see CainiaoStationCode.appCaptured).
+        val uid = Capture.supplierUid()
+        val payload = JSONObject().put("identityCode", code).put("expireTime", expire)
+        if (uid.isNotEmpty()) payload.put("uid", uid)
+        val sig = "$code|$expire|$uid"
+        val now = System.currentTimeMillis()
+        // The app reads one response object more than once; re-forwarding the same code within
+        // the window is noise, but a later re-capture must still land after a Taobao H5 refresh
+        // replaced the stored row.
+        if (lastIdentitySig.get() == sig && now - lastIdentityAt.get() < IDENTITY_DEDUPE_MS) return
+        lastIdentitySig.set(sig)
+        lastIdentityAt.set(now)
+        StoreClient.ingest(IngestPayload(app = APP, uid = "", cainiaoIdentityJson = payload.toString()))
+        module.log(Log.INFO, TAG, "cainiao app identity captured len=${code.length} bound=${uid.isNotEmpty()}")
+    }
+
+    /** Last seed forwarded to the store, plus when: the app reads one response more than once. */
+    private val lastSeedSig = java.util.concurrent.atomic.AtomicReference("")
+    private val lastSeedAt = java.util.concurrent.atomic.AtomicLong(0L)
+    private const val SEED_DEDUPE_MS = 60_000L
+
+    /**
+     * Forwards the offline TOTP seed so ParcelDock can generate the outbound code on its own,
+     * with no Cainiao App process and no network. Bound to the account the app is logged into
+     * right now; an unattributable seed is dropped instead of stored unbound, because a code
+     * minted from another account's seed is rejected at the station and would mix accounts.
+     * The secret itself is never logged.
+     */
+    private fun captureOfflineSeed(
+        module: XposedModule,
+        model: JSONObject,
+        explicitCodeType: String? = null,
+    ) {
+        val now = System.currentTimeMillis()
+        val pairedCodeType = explicitCodeType ?: lastOfflineCodeType.get().takeIf {
+            it.isNotEmpty() && now - lastOfflineCodeTypeAt.get() in 0L..OFFLINE_CODETYPE_WINDOW_MS
+        }
+        val seed = CainiaoTotpGenerator.OfflineSeed.fromApiModel(
+            model = model,
+            nowMs = now,
+            explicitCodeType = pairedCodeType,
+        ) ?: return
+        if (!seed.codeTypeVerified) {
+            module.log(Log.WARN, TAG, "cainiao offline seed skipped: codeType unverified")
+            return
+        }
+        val uid = Capture.supplierUid()
+        if (uid.isEmpty()) {
+            module.log(Log.WARN, TAG, "cainiao offline seed seen but unbound (no Login.getUserId)")
+            return
+        }
+        // The secret only enters a digest: enough to tell two seeds apart, useless in a log.
+        val sig = "$uid|${seed.userIndex}|${seed.periodSec}|${seed.digits}|${seed.codeType}|" +
+            "${seed.expireAtMs}|${seed.secret.hashCode()}"
+        if (lastSeedSig.get() == sig && now - lastSeedAt.get() < SEED_DEDUPE_MS) return
+        lastSeedSig.set(sig)
+        lastSeedAt.set(now)
+        val payload = JSONObject().put("uid", uid).put("seed", seed.toJson())
+        StoreClient.ingest(IngestPayload(app = APP, uid = "", cainiaoTotpSeedJson = payload.toString()))
         module.log(
-            Log.INFO,
-            TAG,
-            "mtop identity captured hasCode=${code.isNotEmpty()} hasTotpSeed=${secret.isNotEmpty() && userIndex > 0L}",
+            Log.INFO, TAG,
+            "cainiao offline seed captured period=${seed.periodSec}s digits=${seed.digits} codeType=${seed.codeType} verified=true bound=true",
         )
     }
 

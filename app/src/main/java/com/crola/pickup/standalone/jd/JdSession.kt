@@ -70,8 +70,11 @@ object JdCookies {
         "https://trade.m.jd.com/",
     )
 
-    fun collect(): Map<String, String> {
-        val manager = CookieManager.getInstance()
+    /**
+     * [manager] is the CookieManager of the JD WebView profile; it defaults to the shared
+     * jar so existing callers keep their signature.
+     */
+    fun collect(manager: CookieManager = CookieManager.getInstance()): Map<String, String> {
         val out = LinkedHashMap<String, String>()
         for (url in COOKIE_URLS) {
             val raw = try {

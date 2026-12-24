@@ -1,5 +1,19 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
+    <!-- RemoteViews is inflated by the system, using a platform ImageView. -->
+    <style name="IslandPickupIcon">
+        <item name="android:layout_width">20dp</item>
+        <item name="android:layout_height">20dp</item>
+        <item name="android:src">@drawable/ic_pickup_notif</item>
+        <item name="android:importantForAccessibility">no</item>
+    </style>
+    <style name="IslandPickupIcon.Dark">
+        <item name="android:tint">#F3F3F1</item>
+    </style>
+    <style name="IslandPickupIcon.Light">
+        <item name="android:tint">#141414</item>
+    </style>
+
     <!-- Compose draws everything; this theme only owns the window before first frame. -->
     <style name="Theme.Pickup" parent="@android:style/Theme.Material.Light.NoActionBar">
         <item name="android:windowBackground">@color/pickup_paper</item>

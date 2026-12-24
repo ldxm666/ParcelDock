@@ -4,11 +4,11 @@ import android.content.Context
 import android.util.Log
 import com.crola.pickup.live.LiveActivityManager
 import com.crola.pickup.model.Apps
+import com.crola.pickup.model.CainiaoStationCode
 import com.crola.pickup.standalone.cainiao.CainiaoCredential
 import com.crola.pickup.standalone.cainiao.CainiaoFetcher
 import com.crola.pickup.standalone.cainiao.CainiaoOutbound
 import com.crola.pickup.standalone.cainiao.TaobaoAuth
-import com.crola.pickup.standalone.douyin.DouyinAuth
 import com.crola.pickup.standalone.douyin.DouyinCredential
 import com.crola.pickup.standalone.douyin.DouyinFetcher
 import com.crola.pickup.standalone.jd.JdAuth
@@ -137,7 +137,8 @@ object AutoFetch {
                 val cookies = CainiaoCredential.parse(row.token)
                 if (cookies.isEmpty()) continue
                 val base = TaobaoAuth.from(cookies)
-                val auth = base.copy(uid = row.uid, label = base.label.ifEmpty { row.label })
+                if (!base.hasLogin || base.uid != row.uid) continue
+                val auth = base.copy(label = base.label.ifEmpty { row.label })
                 val out = try {
                     CainiaoFetcher.fetch(auth)
                 } catch (t: Throwable) {
@@ -145,19 +146,23 @@ object AutoFetch {
                     null
                 } ?: continue
                 if (out.ok) ok++
-                if (out.parcels.isNotEmpty()) {
+                if (out.parcels.isNotEmpty() && db.credentials(Apps.CAINIAO).any { it.uid == row.uid }) {
                     written += db.upsertParcels(out.parcels)
                 }
-                Log.i(TAG, "cainiao ${row.uid.takeLast(4)}: ok=${out.ok} count=${out.sessionCount} parcels=${out.parcels.size}")
+                Log.i(TAG, "cainiao ok=${out.ok} parcels=${out.parcels.size}")
             }
             refreshed += ok
             summary.append(" cainiao=").append(cnCreds.size).append("acct/").append(written).append("written")
             val nowMs = System.currentTimeMillis()
-            val needCnCode = cfg.cainiaoCustomOutbound.isEmpty() && (
-                cfg.cainiaoIdentityCode.isEmpty() ||
-                    cfg.cainiaoIdentityExpireAt in 1L..(nowMs + 5 * 60_000L)
-                )
-            if (needCnCode) {
+            val current = CainiaoStationCode.select(cfg, null, nowMs)
+            if (current == null || (current.source.startsWith("h5_") && current.until <= nowMs + 60_000L)) {
+                val uid = cfg.cainiaoIdentityUid.takeIf { u -> cnCreds.any { it.uid == u } }
+                runCatching { CainiaoOutbound.fetchIdentityCode(ctx, preferredUid = uid, allowBrokerFallback = false) }
+            }
+        } else if (cfg.cainiaoTotpSeed.contains("\"codeTypeVerified\":true")) {
+            val nowMs = System.currentTimeMillis()
+            val current = CainiaoStationCode.select(cfg, null, nowMs)
+            if (current == null || current.until <= nowMs + 60_000L) {
                 runCatching { CainiaoOutbound.fetchIdentityCode(ctx, allowBrokerFallback = false) }
             }
         }
@@ -186,25 +191,13 @@ object AutoFetch {
             var dyWritten = 0
             var dyOk = 0
             for (row in dyCreds) {
-                val cookies = DouyinCredential.parse(row.token)
-                if (cookies.isEmpty()) continue
-                val auth = DouyinAuth.from(cookies, row.uid, row.label)
+                val auth = DouyinCredential.savedAccount(row) ?: continue
                 val out = runCatching { DouyinFetcher.fetch(auth) }.getOrNull() ?: continue
-                if (out.auth.hasLogin && out.auth.uid != row.uid && row.uid.isNotEmpty()) {
-                    runCatching {
-                        db.mergeAccount(Apps.DOUYIN, row.uid, out.auth.uid)
-                        db.upsertCredential(
-                            Apps.DOUYIN,
-                            out.auth.uid,
-                            DouyinCredential.snapshot(out.auth.cookies),
-                            DouyinCredential.KIND_DOUYIN_COOKIE,
-                            System.currentTimeMillis(),
-                        )
-                        db.upsertAccount(Apps.DOUYIN, out.auth.uid, out.auth.label, "", System.currentTimeMillis())
-                        db.deleteCredential(Apps.DOUYIN, row.uid)
-                        db.deleteAccount(Apps.DOUYIN, row.uid)
-                    }
-                }
+                // A changed account must be resolved in the login UI. Never move another
+                // user's rows or replace the selected account during a background refresh.
+                if (out.needsRelogin || out.auth.uid != row.uid ||
+                    db.credentials(Apps.DOUYIN).none { it.uid == row.uid }
+                ) continue
                 if (out.ok) dyOk++
                 if (out.parcels.isNotEmpty()) dyWritten += db.upsertParcels(out.parcels)
             }

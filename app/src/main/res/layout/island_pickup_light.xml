@@ -19,10 +19,7 @@
 
         <ImageView
             android:id="@+id/island_icon"
-            android:layout_width="20dp"
-            android:layout_height="20dp"
-            android:src="@drawable/ic_pickup_notif"
-            android:tint="#141414" />
+            style="@style/IslandPickupIcon.Light" />
 
         <TextView
             android:id="@+id/island_title"

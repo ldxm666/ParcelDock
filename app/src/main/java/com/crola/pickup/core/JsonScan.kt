@@ -43,9 +43,8 @@ object JsonScan {
         "pickupcode", "pickcode", "takecode", "collectcode", "pickupnumber",
         "pickupcodenumber", "pickupcodestr", "pickupcodevalue", "pickupkey",
         "pickupnum", "pickupnumstr", "pickupcodetext", "takecodestr", "takecodenum",
-        "verifycode",
+        "stationorderpickupcode", "cabinetcode", "selfpickcode", "pickupcodelist", "pickupno",
     )
-    private val PICKUP_CHILD_CODE_KEYS = setOf("code", "value", "text", "pickupcode", "codestr", "codeno")
     /**
      * 1D handover/outbound barcode (used to take the parcel away) — NOT the numeric
      * pickup code (which is only used to locate the parcel on the shelf).
@@ -59,7 +58,8 @@ object JsonScan {
     private val TRACKING_KEYS = setOf(
         "trackingnumber", "trackingno", "waybillno", "waybillcode", "waybillnumber",
         "mailno", "mailnostr", "cnmailno", "expressno", "expressnumber", "expresscode",
-        "expressbillno", "billcode", "billno", "orderwaybillno",
+        "expressbillno", "billcode", "billno", "orderwaybillno", "logisticsno", "logisticsnumber",
+        "logisticno", "logisticnumber", "trackno", "mailnumber", "expressorderno", "waybillid",
     )
     private val STATION_KEYS = setOf(
         "pickupstationname", "pickupstation", "pickuppointname", "pickuppoint",
@@ -77,14 +77,14 @@ object JsonScan {
     private val CARRIER_KEYS = setOf(
         "carriername", "carrier", "companyname", "expresscompany", "expresscompanyname",
         "cpname", "expressname", "logisticscompany", "logisticsname", "carriercode",
-        "shippingname", "cpcode", "cpcompanyname", "expresscompanycode",
+        "shippingname", "cpcode", "cpcompanyname", "expresscompanycode", "partnername",
     )
     private val SHELF_KEYS = setOf(
-        "shelfcode", "shelfnumber", "shelfno", "shelf", "gridcode", "cellcode",
+        "shelfcode", "shelfnumber", "shelfno", "stationshelfmap", "shelf", "gridcode", "cellcode",
         "lockercode", "pickupshelf", "shelfnamedesc", "pickupcodeposition", "shelfdesc",
     )
     private val STATUS_KEYS = setOf(
-        "statustag", "statusdesc", "statustext", "statusname", "orderstatusdesc",
+        "statustag", "statusdesc", "statustext", "statusname", "orderstatusdesc", "logisticsstatusdesc", "logisticsstatus",
         "deliverydisplay", "logisticstatusdesc", "logisticstatus", "pkgstatus",
         "packagestatus", "pickstatusdesc", "deliverystatusdesc", "shippingstatusdesc",
         "parcelstatusdesc", "pickupstatusdesc", "expressstatusdesc", "expressstatus",
@@ -97,14 +97,12 @@ object JsonScan {
     private val HINTS = arrayOf(
         "pickup", "takecode", "取件", "parcel", "waybill", "mailno", "station",
         "collectcode", "pickcode", "selfpick", "自提",
-        "verify_code", "verifycode", "cabinet", "pickup_code",
+        "cabinet", "pickup_code", "pick_code", "mail_no", "express_no", "expressno", "trackingnumber",
+        "logisticsno", "logistics_no", "logisticsnumber", "track_no", "packagestation", "stationorderpickupcode",
         "tracking_number", "trackingno", "shipping_name", "sign_code", "scancode",
         "combine_track_list", "combine_list", "package_list", "waiting_list", "package_out_list",
     )
 
-    private val PICKUP_RE = Regex("^[0-9A-Za-z][0-9A-Za-z\\-*#]{1,19}$")
-    private val PICKUP_TEXT_RE = Regex("取件码[：:\\s为]*([0-9A-Za-z][0-9A-Za-z\\-]{1,15})")
-    private val TRACKING_RE = Regex("^[A-Za-z0-9\\-]{6,40}$")
     private val UID_RE = Regex("^[0-9A-Za-z_\\-]{3,40}$")
 
     /** Cheap pre-filter so hooks never pay the JSON parse cost for unrelated responses. */
@@ -153,18 +151,13 @@ object JsonScan {
         return digits >= 4
     }
 
-    private fun pickupish(s: String): Boolean {
-        if (s.length !in 2..20) return false
-        if (!PICKUP_RE.matches(s)) return false
-        if (s.length > 10 && s.all { it.isDigit() }) return false // likely a timestamp/id
-        return s.any { it.isDigit() }
-    }
+    private fun pickupish(s: String): Boolean = ParcelFields.pickup(s).isNotEmpty()
 
     private class Ctx(val app: String) {
         val accounts = LinkedHashMap<String, AccountInfo>()
-        val parcels = LinkedHashMap<String, Parcel>()
+        val parcels = ArrayList<Parcel>()
 
-        fun finish(): Findings = Findings(accounts.values.toList(), parcels.values.toList())
+        fun finish(): Findings = Findings(accounts.values.toList(), ParcelFields.combine(parcels))
 
         fun walkArray(arr: JSONArray, path: List<String>, parentStation: String = "", parentAddr: String = "") {
             for (i in 0 until arr.length()) {
@@ -183,11 +176,10 @@ object JsonScan {
                 val v = obj.opt(k)
                 if (v != null && v != JSONObject.NULL) map[norm(k)] = v
             }
-            val pathNorm = path.joinToString("/")
             val ctxText = path.joinToString(" ") { it.lowercase() }
 
-            collectAccount(obj, map, path, ctxText)
-            collectParcel(map, path, pathNorm, ctxText, obj, parentStation, parentAddr)
+            collectAccount(map, path, ctxText)
+            collectParcel(map, ctxText, obj, parentStation, parentAddr)
 
             // Propagate station context from PDD trackbox combine_list parent group into child track items.
             var childStation = parentStation
@@ -200,12 +192,12 @@ object JsonScan {
             }
 
             // recurse (skip cabinet_info child when already folded into its parent shipping/track parcel)
-            val skipCabinetChild = map.containsKey("traces") &&
-                (map.containsKey("trackingnumber") || map.containsKey("trackingno"))
+            val skipCabinetChild = TRACKING_KEYS.any { ParcelFields.tracking(map[it]?.toString().orEmpty()).isNotEmpty() }
             val it = obj.keys()
             while (it.hasNext()) {
                 val k = it.next()
-                if (skipCabinetChild && norm(k) == "cabinetinfo") continue
+                if (skipCabinetChild && norm(k) in setOf("cabinetinfo", "packagestation")) continue
+                if (skipCabinetChild && norm(k) == "feature" && (obj.optJSONObject(k)?.has("stationOrderPickUpCode") == true)) continue
                 when (val v = obj.opt(k)) {
                     is JSONObject -> walk(v, path + k, childStation, childAddr)
                     is JSONArray -> walkArray(v, path + k, childStation, childAddr)
@@ -226,7 +218,7 @@ object JsonScan {
             return ""
         }
 
-        private fun collectAccount(obj: JSONObject, map: Map<String, Any?>, path: List<String>, ctxText: String) {
+        private fun collectAccount(map: Map<String, Any?>, path: List<String>, ctxText: String) {
             // Never manufacture accounts from nested order/address/mall/receiver/cabinet blocks.
             if (ctxText.contains("order") || ctxText.contains("address") || ctxText.contains("mall") ||
                 ctxText.contains("receiver") || ctxText.contains("goods") || ctxText.contains("shipping") ||
@@ -250,8 +242,6 @@ object JsonScan {
 
         private fun collectParcel(
             map: Map<String, Any?>,
-            path: List<String>,
-            pathNorm: String,
             ctxText: String,
             obj: JSONObject,
             parentStation: String = "",
@@ -265,12 +255,15 @@ object JsonScan {
             // Sibling keys in the same object also establish pickup context (e.g. PDD
             // CabinetInfo.Result: {"code": "...", "pickupCodeTip": "..."}).
             val siblingCtx = map.containsKey("pickupcodetip") || map.containsKey("showqrcodepickup") ||
-                map.containsKey("verifycode") || map.containsKey("virtualnumber") ||
+                map.containsKey("virtualnumber") ||
                 map.containsKey("cabinetaddress") || map.containsKey("vncabinetaddress") ||
                 map.containsKey("scancodeinfo") || map.containsKey("pickcode")
             val pickupCtx = pathCtx || siblingCtx
 
-            val nestedCab = map["cabinetinfo"] as? JSONObject
+            if (ctxText.contains("login") || ctxText.contains("captcha") ||
+                map.keys.any { it in setOf("smscode", "logincode", "password", "captcha") }
+            ) return
+            val nestedCab = map["cabinetinfo"] as? JSONObject ?: map["packagestation"] as? JSONObject
             val nestedScan = map["scancodeinfo"] as? JSONObject
 
             var pickup = ""
@@ -279,40 +272,63 @@ object JsonScan {
                 pickup = extractCodeValue(v)
                 if (pickup.isNotEmpty()) break
             }
-            if (pickup.isEmpty() && nestedCab != null) {
-                for (k in listOf("pick_code", "pickup_code", "code", "verify_code", "take_code")) {
-                    val v = nestedCab.opt(k)
-                    if (v != null && v != JSONObject.NULL) {
-                        val c = extractCodeValue(v)
-                        if (c.isNotEmpty()) {
-                            pickup = c
-                            break
-                        }
-                    }
-                }
+            if (pickup.isEmpty()) pickup = ParcelFields.pickupFrom(nestedCab)
+            if (pickup.isEmpty()) pickup = ParcelFields.pickupFrom(nestedCab, listOf("authCode", "code", "verify_code", "verifyCode"))
+            if (pickup.isEmpty()) pickup = ParcelFields.pickupFrom(map["feature"] as? JSONObject)
+            val stationContext = siblingCtx || ctxText.contains("cabinet") || ctxText.contains("station") ||
+                ctxText.contains("pickup") || ctxText.contains("waiting_list") || ctxText.contains("package_list") ||
+                parentStation.isNotEmpty() || map.containsKey("stationname")
+            if (pickup.isEmpty() && stationContext) {
+                pickup = extractCodeValue(map["verifycode"])
             }
-            if (pickup.isEmpty() && pickupCtx) {
+            if (pickup.isEmpty() && pickupCtx && stationContext) {
                 pickup = extractCodeValue(map["code"] ?: map["codevalue"] ?: map["value"])
             }
             if (pickup.isNotEmpty() && !pickupish(pickup)) pickup = ""
 
-            // text fallback: "取件码 8-2-3021" anywhere in string fields
+            // text fallback: "取件码 8-2-3021" / "取件码是 8472 9103" / "开柜码：【123456】" in strings or traces
             if (pickup.isEmpty()) {
                 for (v in map.values) {
                     if (v is String) {
-                        val m = PICKUP_TEXT_RE.find(v)
-                        if (m != null && pickupish(m.groupValues[1])) {
-                            pickup = m.groupValues[1]
+                        val found = ParcelFields.extractPickupFromText(v)
+                        if (found.isNotEmpty()) {
+                            pickup = found
                             break
                         }
                     }
                 }
             }
+            if (pickup.isEmpty()) {
+                val traces = map["traces"] as? JSONArray
+                if (traces != null) {
+                    for (ti in 0 until minOf(3, traces.length())) {
+                        val info = traces.optJSONObject(ti)?.optString("info").orEmpty()
+                        val found = ParcelFields.extractPickupFromText(info)
+                        if (found.isNotEmpty()) {
+                            pickup = found
+                            break
+                        }
+                    }
+                }
+            }
+            if (pickup.isEmpty()) {
+                val signInfo = map["signcodeinfo"] as? JSONObject
+                if (signInfo != null) {
+                    pickup = ParcelFields.pickupFrom(signInfo, listOf("sign_code", "signCode"))
+                }
+            }
 
-            val tracking = str(map, TRACKING_KEYS).let { if (TRACKING_RE.matches(it)) it else "" }
+            val tracking = TRACKING_KEYS.firstNotNullOfOrNull { key ->
+                ParcelFields.tracking(map[key]?.toString().orEmpty()).ifEmpty { null }
+            }.orEmpty().ifEmpty { ParcelFields.trackingFrom(nestedCab) }
+            if (tracking.isNotEmpty() && pickup.equals(tracking, ignoreCase = true)) pickup = ""
             var station = str(map, STATION_KEYS).take(80)
             if (station.isEmpty() && nestedCab != null) {
-                station = listOf("cabinet_name", "station_name", "name", "title", "company_name")
+                station = listOf(
+                    "stationName", "siteName", "cabinetName", "cabinet_name",
+                    "station_name", "name", "title", "company_name",
+                    "cabinet_address", "vn_cabinet_address",
+                )
                     .firstNotNullOfOrNull { k -> nestedCab.optString(k).trim().takeIf { it.isNotEmpty() && it != "null" } }
                     .orEmpty().take(80)
             }
@@ -326,8 +342,12 @@ object JsonScan {
                 if (cabinetAddressCtx) str(map, GENERIC_ADDRESS_KEYS) else ""
             }.take(120)
             if (address.isEmpty() && nestedCab != null) {
-                address = nestedCab.optString("address").trim().takeIf { it != "null" }.orEmpty().take(120)
+                address = listOf("stationDeliveryAddress", "cabinet_address", "vn_cabinet_address", "address")
+                    .firstNotNullOfOrNull { k -> nestedCab.optString(k).trim().takeIf { it.isNotEmpty() && it != "null" } }
+                    .orEmpty()
+                    .replace("^^^", "").trim().take(120)
             }
+            if (address == station) address = ""
             if (station.isEmpty() && parentStation.isNotEmpty()) station = parentStation
             if (address.isEmpty() && parentAddr.isNotEmpty()) address = parentAddr
             if (station.isEmpty() && stationListCtx && address.isNotEmpty()) {
@@ -344,7 +364,7 @@ object JsonScan {
             }
             var shelf = str(map, SHELF_KEYS).take(40)
             if (shelf.isEmpty() && nestedCab != null) {
-                shelf = nestedCab.optString("shelf").trim().takeIf { it != "null" }.orEmpty().take(40)
+                shelf = ParcelFields.stationShelf(nestedCab)
             }
             var rawStatus = str(map, STATUS_KEYS).take(40)
             // Extract latest trace statusTag / info when present (e.g. PDD /api/express/shipping/track).
@@ -355,8 +375,8 @@ object JsonScan {
                 val info = latestTrace.optString("info").trim()
                 rawStatus = when {
                     !tag.isNullOrEmpty() -> tag
-                    info.contains("已签收") || info.contains("已取件") -> "已签收"
-                    info.contains("待取件") || info.contains("已到达") || info.contains("代收") -> "待取件"
+                    ParcelFields.collected(info) -> "已签收"
+                    ParcelFields.awaitingPickup(info) || info.contains("已到达") -> "待取件"
                     info.contains("派送") -> "派送中"
                     info.contains("暂无物流") -> "已发货"
                     info.isNotEmpty() -> "运输中"
@@ -404,67 +424,23 @@ object JsonScan {
             if (pickup.isEmpty() && tracking.isEmpty()) return
             if (pickup.isEmpty() && station.isEmpty() && status.isEmpty() && carrier.isEmpty()) return
 
-            val key = (pickup + "|" + tracking + "|" + station).ifBlank { tracking }
             val raw = try {
                 obj.toString().take(3000)
             } catch (_: Throwable) {
                 ""
             }
-            val existing = parcels[key]
-            if (existing == null) {
-                parcels[key] = Parcel(
-                    key = "", app = app, accountUid = "", accountLabel = "",
-                    pickupCode = pickup, barcode = barcode, codeType = codeType,
-                    stationName = station, stationAddress = address,
-                    carrier = carrier, trackingNo = tracking,
-                    phoneTail = phoneTail, shelf = shelf, status = status,
-                    updatedAt = System.currentTimeMillis(), raw = raw,
-                )
-            } else if (existing.pickupCode.isEmpty() && pickup.isNotEmpty()) {
-                parcels[key] = existing.copy(pickupCode = pickup, phoneTail = existing.phoneTail.ifEmpty { phoneTail })
-            }
+            // Keep every observation until combine() has merged status, shelf and scan data.
+            parcels += Parcel(
+                key = "", app = app, accountUid = "", accountLabel = "",
+                pickupCode = pickup, barcode = barcode, codeType = codeType,
+                stationName = station, stationAddress = address,
+                carrier = carrier, trackingNo = tracking,
+                phoneTail = phoneTail, shelf = shelf, status = status,
+                updatedAt = System.currentTimeMillis(), raw = raw,
+            )
         }
 
-        private fun cleanCodeToken(raw: String): String {
-            var t = raw.trim()
-            if (t.startsWith("取件码")) t = t.removePrefix("取件码").trim(' ', ':', '：')
-            if (t.startsWith("提货码")) t = t.removePrefix("提货码").trim(' ', ':', '：')
-            return t
-        }
-
-        private fun extractCodeValue(v: Any?): String = when (v) {
-            is String -> cleanCodeToken(v).let { if (pickupish(it)) it else "" }
-            is Number -> v.toString()
-            is JSONObject -> {
-                var out = ""
-                for (k in PICKUP_CHILD_CODE_KEYS) {
-                    val c = v.opt(k)
-                    if (c is String) {
-                        val cleaned = cleanCodeToken(c)
-                        if (pickupish(cleaned)) {
-                            out = cleaned; break
-                        }
-                    } else if (c is Number) {
-                        out = c.toString(); break
-                    }
-                }
-                out
-            }
-            is JSONArray -> {
-                var out = ""
-                for (i in 0 until v.length()) {
-                    val c = v.opt(i)
-                    val s = when (c) {
-                        is String -> cleanCodeToken(c).let { if (pickupish(it)) it else "" }
-                        is JSONObject -> extractCodeValue(c)
-                        else -> ""
-                    }
-                    if (s.isNotEmpty()) { out = s; break }
-                }
-                out
-            }
-            else -> ""
-        }
+        private fun extractCodeValue(v: Any?): String = ParcelFields.pickupValue(v)
     }
 
     private fun isStationName(s: String): Boolean {

@@ -63,6 +63,7 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.crola.pickup.BuildConfig
 import com.crola.pickup.ui.PhoneResult
 import com.crola.pickup.ui.PickupController
 import com.crola.pickup.ui.components.ActionButton
@@ -398,7 +399,7 @@ private fun ConfigSheetContent(controller: PickupController, onDismiss: () -> Un
 
         Spacer(Modifier.height(8.dp))
         Text(
-            text = "取件码助手 1.0.2 · libxposed API 102",
+            text = "取件码助手 ${BuildConfig.VERSION_NAME} · libxposed API 102",
             style = Type.caption,
             color = c.inkFaint,
             modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp),

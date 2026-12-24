@@ -44,6 +44,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import com.crola.pickup.model.Apps
 import com.crola.pickup.service.AutoFetch
+import com.crola.pickup.standalone.WebProfiles
 import com.crola.pickup.standalone.h5.H5ResponseBridge
 import com.crola.pickup.store.CredentialRow
 import com.crola.pickup.store.IngestHandler
@@ -106,6 +107,10 @@ private fun JdStandaloneScreen(app: Context, onBack: () -> Unit) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val web = remember { WebView(context) }
+    // Bind the login WebView to its own profile so clearing or switching accounts here can
+    // never wipe another provider's cookies. Falls back to the shared jar when unsupported.
+    val profileManager = remember(web) { WebProfiles.bind(web, WebProfiles.JD) }
+    val cookieManager = profileManager ?: CookieManager.getInstance()
 
     var accounts by remember { mutableStateOf<List<CredentialRow>>(emptyList()) }
     var loggedIn by remember { mutableStateOf(false) }
@@ -138,7 +143,7 @@ private fun JdStandaloneScreen(app: Context, onBack: () -> Unit) {
         resultTone = Tone.NEUTRAL
         scope.launch {
             val (outcome, written) = withContext(Dispatchers.IO) {
-                JdCredential.apply(auth.cookies)
+                JdCredential.apply(auth.cookies, cookieManager)
                 val db = PickupDb.get(app)
                 val now = System.currentTimeMillis()
                 runCatching {
@@ -182,7 +187,7 @@ private fun JdStandaloneScreen(app: Context, onBack: () -> Unit) {
     }
 
     fun refreshSessionStatus(autoSyncIfNew: Boolean) {
-        val cookies = JdCookies.collect()
+        val cookies = JdCookies.collect(cookieManager)
         val auth = JdAuth.from(cookies)
         loggedIn = auth.hasLogin
         authLabel = if (auth.hasLogin) auth.label else ""
@@ -204,7 +209,7 @@ private fun JdStandaloneScreen(app: Context, onBack: () -> Unit) {
     }
 
     fun clearLogin() {
-        JdCredential.clear {
+        JdCredential.clear(cookieManager) {
             scope.launch {
                 lastSyncedUid[0] = null
                 loggedIn = false
@@ -219,7 +224,7 @@ private fun JdStandaloneScreen(app: Context, onBack: () -> Unit) {
     }
 
     fun switchToNewLogin() {
-        JdCredential.clear {
+        JdCredential.clear(cookieManager) {
             scope.launch {
                 lastSyncedUid[0] = null
                 loggedIn = false
@@ -235,19 +240,20 @@ private fun JdStandaloneScreen(app: Context, onBack: () -> Unit) {
 
     fun switchToAccount(row: CredentialRow) {
         val cookies = JdCredential.parse(row.token)
-        if (cookies.isEmpty()) {
-            resultText = "该账号快照为空，无法切换。"
+        val base = JdAuth.from(cookies)
+        if (cookies.isEmpty() || !base.hasLogin) {
+            resultText = "该账号快照不完整（缺少 pt_key / pt_pin），请重新登录京东。"
             resultTone = Tone.DANGER
             return
         }
+
         lastSyncedUid[0] = row.uid
         currentUid = row.uid
         authLabel = row.label.ifEmpty { row.uid }
         showLoginWeb = false
         web.stopLoading()
-        JdCredential.replaceAll(cookies) {
+        JdCredential.replaceAll(cookies, cookieManager) {
             scope.launch {
-                val base = JdAuth.from(cookies)
                 val auth = base.copy(uid = row.uid, label = base.label.ifEmpty { row.label })
                 refreshSessionStatus(autoSyncIfNew = false)
                 syncAccountNow(auth, "已切换到 ${auth.label}")
@@ -325,7 +331,7 @@ private fun JdStandaloneScreen(app: Context, onBack: () -> Unit) {
     }
 
     DisposableEffect(web) {
-        val cm = CookieManager.getInstance()
+        val cm = cookieManager
         cm.setAcceptCookie(true)
         cm.setAcceptThirdPartyCookies(web, true)
         web.setOnTouchListener { v, event ->
@@ -356,7 +362,7 @@ private fun JdStandaloneScreen(app: Context, onBack: () -> Unit) {
             web = web,
             onJsonResponse = { _, body ->
                 scope.launch(Dispatchers.IO) {
-                    val cookies = JdCookies.collect()
+                    val cookies = JdCookies.collect(cookieManager)
                     val auth = JdAuth.from(cookies)
                     if (!auth.hasLogin) return@launch
                     val parcels = JdParcelParser.parseJson(body, auth.uid, auth.label)
@@ -387,7 +393,7 @@ private fun JdStandaloneScreen(app: Context, onBack: () -> Unit) {
                     return true
                 }
                 // Guard against login <-> returnurl redirect loops once pt_key is already present.
-                if (url.contains("plogin.m.jd.com") && JdAuth.from(JdCookies.collect()).hasLogin) {
+                if (url.contains("plogin.m.jd.com") && JdAuth.from(JdCookies.collect(cookieManager)).hasLogin) {
                     Log.i(JD_LOG_TAG, "stopped plogin redirect loop (already logged in)")
                     view?.stopLoading()
                     view?.post { refreshSessionStatus(autoSyncIfNew = true) }
@@ -416,7 +422,7 @@ private fun JdStandaloneScreen(app: Context, onBack: () -> Unit) {
         if (!loggedIn) {
             while (!loggedIn) {
                 delay(1000L)
-                val cookies = JdCookies.collect()
+                val cookies = JdCookies.collect(cookieManager)
                 if (JdAuth.from(cookies).hasLogin) {
                     refreshSessionStatus(autoSyncIfNew = true)
                     break
@@ -438,7 +444,7 @@ private fun JdStandaloneScreen(app: Context, onBack: () -> Unit) {
             showLoginWeb = false
             val firstCookies = JdCredential.parse(first.token)
             if (firstCookies.isNotEmpty()) {
-                JdCredential.apply(firstCookies)
+                JdCredential.apply(firstCookies, cookieManager)
             }
             refreshSessionStatus(autoSyncIfNew = false)
             // Automatically run a background sync once upon entering when already logged in.
@@ -586,7 +592,7 @@ private fun JdStandaloneScreen(app: Context, onBack: () -> Unit) {
                 ActionButton(
                     label = if (busy) "正在后台同步…" else "立即同步京东快递",
                     onClick = {
-                        val auth = JdAuth.from(JdCookies.collect())
+                        val auth = JdAuth.from(JdCookies.collect(cookieManager))
                         if (auth.hasLogin) {
                             syncAccountNow(auth, "手动触发")
                         } else {

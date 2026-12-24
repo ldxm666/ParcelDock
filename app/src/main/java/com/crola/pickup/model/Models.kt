@@ -105,8 +105,14 @@ data class IngestPayload(
     val appMeta: String = "",
     /** JSON object of app MTOP request headers captured from the app process (x-sid/x-uid/...). */
     val appHeaders: String = "",
-    /** Passive Cainiao identity-code / offline-TOTP seed metadata captured from MTOP responses. */
+    /** Cainiao display code and expiry only. */
     val cainiaoIdentityJson: String = "",
+    /**
+     * Cainiao offline TOTP seed JSON: `{"uid":"<taobao uid>","seed":{...}}`, captured from
+     * `mtop.cainiao.nbpickup.native.identitycode.get[.cn]`. It never leaves the device: the
+     * module process stores it in its own DB and mints the outbound code locally.
+     */
+    val cainiaoTotpSeedJson: String = "",
     /** Passive PDD outbound identity barcode metadata captured from trackbox responses. */
     val pddIdentityJson: String = "",
 ) {
@@ -133,6 +139,7 @@ data class IngestPayload(
         if (appMeta.isNotEmpty()) root.put("appMeta", appMeta)
         if (appHeaders.isNotEmpty()) root.put("appHeaders", appHeaders)
         if (cainiaoIdentityJson.isNotEmpty()) root.put("cainiaoIdentityJson", cainiaoIdentityJson)
+        if (cainiaoTotpSeedJson.isNotEmpty()) root.put("cainiaoTotpSeedJson", cainiaoTotpSeedJson)
         if (pddIdentityJson.isNotEmpty()) root.put("pddIdentityJson", pddIdentityJson)
         val arr = JSONArray()
         parcels.forEach { arr.put(it.toJson()) }
@@ -152,8 +159,17 @@ data class ModuleConfig(
     val cainiaoIdentityCode: String = "",
     val cainiaoIdentityExpire: String = "",
     val cainiaoIdentityExpireAt: Long = 0L,
+    val cainiaoIdentitySource: String = "",
+    val cainiaoIdentityUid: String = "",
     /** Optional manual/screen-captured override for Cainiao outbound barcode. */
     val cainiaoCustomOutbound: String = "",
+    val cainiaoCustomExpireAt: Long = 0L,
+    val cainiaoCustomUid: String = "",
+    val cainiaoScreenCode: String = "",
+    val cainiaoScreenExpireAt: Long = 0L,
+    /** Offline TOTP seed (`OfflineSeed.toJson()`) and the account it was captured for. */
+    val cainiaoTotpSeed: String = "",
+    val cainiaoTotpSeedUid: String = "",
     /** Auto-fetched PDD global station identity barcode (/api/express_trackbox/generate_identification_code). */
     val pddIdentityCode: String = "",
     val pddIdentityExpireAt: Long = 0L,

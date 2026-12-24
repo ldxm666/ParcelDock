@@ -44,6 +44,7 @@ import com.crola.pickup.MainActivity
 import com.crola.pickup.R
 import com.crola.pickup.live.LiveActivityManager
 import com.crola.pickup.live.LiveNotificationSupport
+import com.crola.pickup.model.CainiaoStationCode
 import com.crola.pickup.service.AutoFetch
 import com.crola.pickup.store.IngestHandler
 import com.crola.pickup.store.PickupDb
@@ -159,7 +160,7 @@ class FloatingCaptureService : Service() {
                 } else {
                     showResultPill(
                         title = "悬浮识码已开启",
-                        subtitle = "点击悬浮球即可截取取件码或快递单号",
+                        subtitle = if (FloatingCaptureController.stationRequested()) "在菜鸟出库页点悬浮球识别原码" else "点击悬浮球即可截取取件码或快递单号",
                         accent = COLOR_ACCENT,
                         openParcelKey = null,
                         durationMs = 2600L,
@@ -284,7 +285,7 @@ class FloatingCaptureService : Service() {
 
     private fun triggerCapture() {
         if (projection == null || imageReader == null) {
-            FloatingCaptureController.start(applicationContext, autoCapture = true)
+            FloatingCaptureController.start(applicationContext, autoCapture = !FloatingCaptureController.stationRequested())
             return
         }
         if (!capturing.compareAndSet(false, true)) return
@@ -327,11 +328,21 @@ class FloatingCaptureService : Service() {
         }
 
         updateBubbleAppearance(ready = true, scanning = true)
+        val stationOnly = FloatingCaptureController.stationRequested()
         ocrExecutor.execute {
             try {
                 val bmpHeight = bitmap.height
-                val rawLines = try {
-                    recognizer.recognize(bitmap)
+                val (rawLines, stationCode) = try {
+                    // An explicit station request reads only the bars, even if the page title
+                    // cannot be recognised. No parcel text from that frame is imported.
+                    val recognized = if (stationOnly) emptyList() else recognizer.recognize(bitmap)
+                    val code = if (stationOnly || recognized.any { it.text.contains("出库码") || it.text.contains("身份码") }) {
+                        val width = bitmap.width
+                        val pixels = IntArray(width * bmpHeight)
+                        bitmap.getPixels(pixels, 0, width, 0, 0, width, bmpHeight)
+                        StationBarcodeReader.read(width, bmpHeight, pixels)
+                    } else null
+                    recognized to code
                 } finally {
                     if (!bitmap.isRecycled) bitmap.recycle()
                 }
@@ -341,17 +352,38 @@ class FloatingCaptureService : Service() {
                 val parsed = ScreenPickupParser.parse(lines)
                 val db = PickupDb.get(applicationContext)
 
-                var updatedOutboundLabel = ""
-                if (parsed.cainiaoOutboundCode.isNotEmpty()) {
-                    db.setConfig("cainiao_identity_code", parsed.cainiaoOutboundCode)
-                    db.setConfig("cainiao_identity_expire_at", (System.currentTimeMillis() + 25L * 60L * 1000L).toString())
-                    db.setConfig("cainiao_identity_source", "screen_ocr")
-                    updatedOutboundLabel = "菜鸟出库码"
+                if (stationOnly || stationCode != null) {
+                    val now = System.currentTimeMillis()
+                    val saved = stationCode != null && db.saveCainiaoCode(
+                        stationCode, now + CainiaoStationCode.IMPORT_WINDOW_MS, "screen_barcode",
+                    )
+                    val display = if (saved) CainiaoStationCode.screen(db.config(), now)
+                        ?.takeIf { it.code == stationCode } else null
+                    if (display != null) {
+                        FloatingCaptureController.finishStationRequest()
+                        IngestHandler.notifyDataChanged(applicationContext)
+                    }
+                    val message = when {
+                        display != null -> "已识别菜鸟原码"
+                        stationCode != null -> "原码已过期，请在菜鸟刷新"
+                        else -> "未读到原码，请完整显示菜鸟条码后重试"
+                    }
+                    FloatingCaptureController.setLastSummary(message)
+                    mainHandler.post {
+                        finishCaptureUi()
+                        showResultPill(
+                            message, if (display != null) "点此在模块内亮码，最多展示 2 分钟" else "请在菜鸟首页点「出库码」",
+                            if (display != null) COLOR_ACCENT else COLOR_WARN, null, 6_000L,
+                            stationDeadline = display?.until,
+                        )
+                    }
+                    return@execute
                 }
+                var updatedOutboundLabel = ""
                 if (parsed.pddOutboundCode.isNotEmpty()) {
                     db.setConfig("pdd_identity_code", parsed.pddOutboundCode)
                     db.setConfig("pdd_identity_expire_at", (System.currentTimeMillis() + 5L * 60L * 1000L).toString())
-                    updatedOutboundLabel = if (updatedOutboundLabel.isEmpty()) "拼多多出库码" else "出库码"
+                    updatedOutboundLabel = "拼多多出库码"
                 }
 
                 val ingest = if (parsed.parcels.isNotEmpty()) {
@@ -370,7 +402,11 @@ class FloatingCaptureService : Service() {
                     AutoFetch.maybeRun(applicationContext)
                 }
 
-                val (title, subtitle, accent, openKey) = buildResultMessage(ingest, updatedOutboundLabel)
+                val (title, subtitle, accent, openKey) = if (parsed.cainiaoOutboundCode.isNotEmpty() &&
+                    updatedOutboundLabel.isEmpty() && ingest == null
+                ) {
+                    Quad("未读到菜鸟条形码", "请完整显示菜鸟出库页的条形码再识别", COLOR_WARN, null)
+                } else buildResultMessage(ingest, updatedOutboundLabel)
                 FloatingCaptureController.setLastSummary(if (subtitle.isEmpty()) title else "$title · $subtitle")
                 mainHandler.post {
                     finishCaptureUi()
@@ -726,6 +762,7 @@ class FloatingCaptureService : Service() {
         accent: Int,
         openParcelKey: String?,
         durationMs: Long,
+        stationDeadline: Long? = null,
     ) {
         removeToastOverlay()
         val root = LinearLayout(this).apply {
@@ -768,9 +805,9 @@ class FloatingCaptureService : Service() {
         }
         root.addView(col, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
 
-        if (openParcelKey != null) {
+        if (openParcelKey != null || stationDeadline != null) {
             val btn = TextView(this).apply {
-                text = "查看"
+                text = if (stationDeadline != null) "模块亮码" else "查看"
                 setTextColor(Color.WHITE)
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
                 setPadding(dp(10), dp(5), dp(10), dp(5))
@@ -787,7 +824,9 @@ class FloatingCaptureService : Service() {
 
         root.setOnClickListener {
             removeToastOverlay()
-            if (openParcelKey != null) {
+            if (stationDeadline != null) {
+                runCatching { startActivity(CapturedStationActivity.intent(this, stationDeadline)) }
+            } else if (openParcelKey != null) {
                 val launch = Intent(this, MainActivity::class.java).apply {
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
                     if (openParcelKey.isNotEmpty()) {

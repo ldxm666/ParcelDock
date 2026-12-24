@@ -2,6 +2,7 @@ package com.crola.pickup.standalone.cainiao
 
 import android.content.Context
 import android.content.Intent
+import com.crola.pickup.model.Apps
 import com.crola.pickup.store.PickupDb
 import org.json.JSONObject
 import java.util.UUID
@@ -114,8 +115,7 @@ object CainiaoMtopBridge {
 
     /**
      * Fetches the user's 出库码 / 身份码 (Cainiao identity code, shown at the station).
-     * Prefers built-in login-state H5 fetch ([CainiaoOutbound]) + local offline TOTP, falling
-     * back to the in-app Cainiao MTOP broker only if needed.
+     * Only the current, validated response is returned.
      */
     fun fetchIdentityCode(ctx: Context, timeoutMs: Long = 25_000L): Reply? {
         val out = CainiaoOutbound.fetchIdentityCode(
@@ -126,7 +126,7 @@ object CainiaoMtopBridge {
         return if (out.ok && out.code.isNotEmpty()) {
             Reply(
                 id = "standalone",
-                via = out.source.ifEmpty { "h5_mini_app" },
+                via = out.source,
                 ret = "SUCCESS",
                 msg = "",
                 data = JSONObject().put(
@@ -140,11 +140,11 @@ object CainiaoMtopBridge {
         } else if (out.error.isNotEmpty()) {
             Reply(
                 id = "standalone",
-                via = "h5_mini_app",
+                via = "standalone",
                 ret = "FAIL",
                 msg = out.error,
                 data = null,
-                raw = "via=h5_mini_app ret=FAIL msg=${out.error}",
+                raw = "via=standalone ret=FAIL msg=${out.error}",
             )
         } else {
             null
@@ -157,31 +157,25 @@ object CainiaoMtopBridge {
             put("appName", "GUOGUO")
             put("verifyVersion", "V2")
         }
-        val r = request(ctx, "mtop.cainiao.nbpickup.identitycode.get.cn", data, timeoutMs = timeoutMs) ?: return null
-        if (r.ok) {
-            val model = r.data?.optJSONObject("model")
-            val code = model?.optString("identityCode").orEmpty().trim()
-            if (code.isNotEmpty()) {
-                val db = PickupDb.get(ctx)
-                val expireRaw = model?.optString("expireTime").orEmpty()
-                val expireAt = CainiaoOutbound.parseExpireAtMs(expireRaw)
-                CainiaoOutbound.saveIdentityCode(
-                    ctx = ctx,
-                    db = db,
-                    code = code,
-                    expireAtMs = expireAt,
-                    expireRaw = expireRaw,
-                    source = "broker",
-                )
-            }
-        }
-        return r
+        return request(ctx, "mtop.cainiao.nbpickup.identitycode.get.cn", data, timeoutMs = timeoutMs)
     }
 
-    /** Opportunistically caches Cainiao's offline TOTP seed via the broker while Cainiao is awake. */
+    /**
+     * Opportunistically caches Cainiao's offline TOTP seed while the Cainiao App is awake, so
+     * ParcelDock can afterwards mint the outbound code itself with no Cainiao process at all.
+     *
+     * The broker reply carries no account identifier, so the seed is only bound when ParcelDock
+     * holds exactly one Cainiao account; with several accounts the seed is dropped rather than
+     * risk minting another account's code. This is a bonus path — the `MtopResponse` hook already
+     * captures the same response with a verified `Login.getUserId`.
+     */
     fun tryCacheOfflineSeedViaBroker(ctx: Context, timeoutMs: Long = 2_500L): Boolean {
+        val db = PickupDb.get(ctx)
+        val creds = db.credentials(Apps.CAINIAO)
+        if (creds.size != 1) return false
+        val requestedCodeType = "B"
         val data = JSONObject().apply {
-            put("codeType", "B")
+            put("codeType", requestedCodeType)
             put("channel", "GUOGUO")
             put("verifyVersion", "V2")
         }
@@ -189,8 +183,13 @@ object CainiaoMtopBridge {
             ?: return false
         if (!r.ok) return false
         val model = r.data?.optJSONObject("model") ?: return false
-        val seed = CainiaoTotpGenerator.OfflineSeed.fromApiModel(model) ?: return false
-        CainiaoOutbound.saveOfflineSeed(PickupDb.get(ctx), seed)
+        val seed = CainiaoTotpGenerator.OfflineSeed.fromApiModel(
+            model = model,
+            explicitCodeType = requestedCodeType,
+        ) ?: return false
+        if (!seed.isStationUsable()) return false
+        db.setConfig(CainiaoOutbound.CONFIG_TOTP_SEED, seed.toJson())
+        db.setConfig(CainiaoOutbound.CONFIG_TOTP_SEED_UID, creds.single().uid.removePrefix("cn:"))
         return true
     }
 

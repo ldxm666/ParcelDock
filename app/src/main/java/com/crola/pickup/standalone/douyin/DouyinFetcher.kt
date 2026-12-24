@@ -32,6 +32,7 @@ object DouyinFetcher {
         val uid: String = "",
         val label: String = "",
         val error: String = "",
+        val stoppedByHttp: Int? = null,
     )
 
     data class Outcome(
@@ -41,6 +42,23 @@ object DouyinFetcher {
         val message: String,
         val needsRelogin: Boolean = false,
     )
+
+    // A profile can still be valid when the separate order service needs a new login.
+    // Only an order-list success counts as a completed sync, including an empty list.
+    internal fun orderResult(
+        auth: DouyinAuth,
+        parcels: List<Parcel>,
+        ordersRead: Boolean,
+        loginRequired: Boolean,
+    ): Outcome = when {
+        loginRequired -> Outcome(false, auth, emptyList(), "抖音商城登录已失效，请重新登录或切换已保存账号", true)
+        ordersRead -> Outcome(
+            true, auth, parcels,
+            if (parcels.isEmpty()) "同步成功，当前未发现可显示的包裹"
+            else "已同步 ${parcels.size} 条抖音商城包裹，其中 ${parcels.count { it.pickupCode.isNotEmpty() }} 条有取件码",
+        )
+        else -> Outcome(false, auth, emptyList(), "暂时无法获取订单，已保留登录信息，请稍后重试")
+    }
 
     fun fetchAccountProfile(cookieHeader: String, csrfToken: String = ""): AccountProfile {
         if (cookieHeader.isEmpty()) return AccountProfile(false, error = "无 cookie")
@@ -54,6 +72,7 @@ object DouyinFetcher {
             origin = null,
             csrfToken = csrfToken,
         )
+        if (resp.code in stopCodes) return AccountProfile(false, stoppedByHttp = resp.code)
         Log.i(TAG, "profile passport HTTP ${resp.code} bodyLen=${resp.body.length} err=${resp.errType}")
         if (resp.code in 200..299 && resp.body.startsWith("{")) {
             val parsed = parsePassportAccountInfo(resp.body)
@@ -70,6 +89,7 @@ object DouyinFetcher {
             origin = null,
             csrfToken = csrfToken,
         )
+        if (resp2.code in stopCodes) return AccountProfile(false, stoppedByHttp = resp2.code)
         Log.i(TAG, "profile webSelf HTTP ${resp2.code} bodyLen=${resp2.body.length} err=${resp2.errType}")
         if (resp2.code in 200..299 && resp2.body.startsWith("{")) {
             runCatching {
@@ -101,6 +121,8 @@ object DouyinFetcher {
         }
     }
 
+    private val stopCodes = setOf(401, 403, 429)
+
     fun fetch(baseAuth: DouyinAuth): Outcome {
         if (!baseAuth.hasLogin || baseAuth.cookieHeader.isEmpty()) {
             return Outcome(
@@ -117,6 +139,7 @@ object DouyinFetcher {
 
         // 1. Resolve live UID & nickname via official passport account info.
         val profile = fetchAccountProfile(baseAuth.cookieHeader, csrfToken)
+        profile.stoppedByHttp?.let { return orderResult(baseAuth, emptyList(), false, it == 401) }
         val auth = if (profile.ok && profile.uid.isNotEmpty()) {
             baseAuth.copy(
                 uid = profile.uid,
@@ -130,8 +153,7 @@ object DouyinFetcher {
         val merged = LinkedHashMap<String, Parcel>()
         val orderIds = LinkedHashSet<String>()
         var anyOk = false
-        var authExpired = false
-        var lastErr = ""
+        fun interrupted(loginRequired: Boolean) = orderResult(auth, emptyList(), false, loginRequired)
 
         // 2. Query official Douyin Mall YATA order list (exact OrderCommonYataRequest schema:
         // tab=0 all orders, tab=3 wait-receive; query_params omitted on first page).
@@ -154,6 +176,7 @@ object DouyinFetcher {
                     csrfToken = csrfToken,
                     body = body,
                 )
+                if (resp.code in stopCodes) return interrupted(resp.code == 401)
                 if (resp.code in 200..299 && resp.body.startsWith("{")) {
                     val root = runCatching { JSONObject(resp.body) }.getOrNull()
                     val statusCode = root?.optInt("status_code", -1) ?: -1
@@ -163,21 +186,16 @@ object DouyinFetcher {
                     val ids = DouyinParcelParser.extractOrderIds(resp.body)
                     Log.i(TAG, "yata tab=$tab HTTP ${resp.code} sc=$statusCode len=${resp.body.length} keys=[$topKeys] ids=${ids.size} parsed=${parsed.size}")
                     if (statusCode == 250000002 || statusMsg.contains("重新登录") || statusMsg.contains("未登录")) {
-                        authExpired = true
-                        lastErr = "抖音商城接口提示重新登录（status=$statusCode）"
-                        continue
+                        return interrupted(true)
                     }
                     for (p in parsed) mergeParcel(merged, p)
                     orderIds.addAll(ids)
                     if (statusCode == 0 || parsed.isNotEmpty() || ids.isNotEmpty()) {
                         anyOk = true
                         urlSuccess = true
-                    } else if (statusMsg.isNotEmpty()) {
-                        lastErr = statusMsg
                     }
                 } else {
                     Log.i(TAG, "yata tab=$tab HTTP ${resp.code} bodyLen=${resp.body.length} err=${resp.errType}")
-                    if (lastErr.isEmpty()) lastErr = "orderListQuery HTTP ${resp.code} ${resp.errType}".trim()
                 }
             }
             if (urlSuccess) break
@@ -198,6 +216,7 @@ object DouyinFetcher {
                     origin = null,
                     csrfToken = csrfToken,
                 )
+                if (resp.code in stopCodes) return interrupted(resp.code == 401)
                 if (resp.code in 200..299 && resp.body.startsWith("{")) {
                     val root = runCatching { JSONObject(resp.body) }.getOrNull()
                     val msg = root?.optString("msg").orEmpty().ifEmpty { root?.optString("message").orEmpty() }
@@ -207,21 +226,16 @@ object DouyinFetcher {
                     val ids = DouyinParcelParser.extractOrderIds(resp.body)
                     Log.i(TAG, "orderList HTTP ${resp.code} code=$codeStr sc=$statusCode keys=[${sampleKeys(root)}] ids=${ids.size} parsed=${parsed.size}")
                     if (msg.contains("未登录") || msg.contains("会话过期") || codeStr == "10001010A") {
-                        authExpired = true
-                        if (lastErr.isEmpty()) lastErr = "抖音商城接口提示未登录（$codeStr）"
-                        continue
+                        return interrupted(true)
                     }
                     for (p in parsed) mergeParcel(merged, p)
                     orderIds.addAll(ids)
                     if (codeStr == "0" || statusCode == 0 || parsed.isNotEmpty() || ids.isNotEmpty()) {
                         anyOk = true
                         break
-                    } else if (msg.isNotEmpty() && lastErr.isEmpty()) {
-                        lastErr = msg
                     }
                 } else {
                     Log.i(TAG, "orderList HTTP ${resp.code} bodyLen=${resp.body.length} err=${resp.errType}")
-                    if (lastErr.isEmpty()) lastErr = "orderList HTTP ${resp.code} ${resp.errType}".trim()
                 }
             }
         }
@@ -237,38 +251,15 @@ object DouyinFetcher {
                 origin = null,
                 csrfToken = csrfToken,
             )
+            if (resp.code in stopCodes) return interrupted(resp.code == 401)
             if (resp.code in 200..299 && resp.body.startsWith("{")) {
                 val parsed = DouyinParcelParser.parseJson(resp.body, auth.uid, auth.label, now)
                 for (p in parsed) mergeParcel(merged, p)
             }
         }
 
-        Log.i(TAG, "autoFetch uidTail=${auth.uid.takeLast(4)} ok=$anyOk profileOk=${profile.ok} orders=${orderIds.size} parcels=${merged.size} err=$lastErr")
-        return when {
-            anyOk -> Outcome(
-                ok = true,
-                auth = auth,
-                parcels = merged.values.toList(),
-                message = if (merged.isNotEmpty()) {
-                    "已自动同步 ${merged.size} 条抖音商城包裹（含取件码 ${merged.values.count { it.pickupCode.isNotEmpty() }} 条）"
-                } else {
-                    "后台同步成功，当前无近 30 天待取/在途包裹"
-                },
-            )
-            profile.ok -> Outcome(
-                ok = true,
-                auth = auth,
-                parcels = merged.values.toList(),
-                message = lastErr.ifEmpty { "账号有效（${auth.label}），已加入后台自动同步队列" },
-            )
-            else -> Outcome(
-                ok = false,
-                auth = auth,
-                parcels = emptyList(),
-                message = lastErr.ifEmpty { "登录态校验未通过（${profile.error}），请重新登录抖音账号" },
-                needsRelogin = authExpired,
-            )
-        }
+        Log.i(TAG, "autoFetch ok=$anyOk orders=${orderIds.size} parcels=${merged.size}")
+        return orderResult(auth, merged.values.toList(), anyOk, false)
     }
 
     private fun sampleKeys(root: JSONObject?): String {

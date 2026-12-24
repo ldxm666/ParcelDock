@@ -1,9 +1,12 @@
 package com.crola.pickup.core
 
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.SharedPreferences
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -27,6 +30,7 @@ object StoreClient {
         Thread(r, "pickup-store").apply { isDaemon = true }
     }
     private const val MODULE_PKG = "io.github.ldxm666.parceldock"
+    private const val REQUEST_PERMISSION = "$MODULE_PKG.permission.MODULE_REQUEST"
     private const val RECEIVER = "com.crola.pickup.store.IngestReceiver"
     private const val ACTION_INGEST = "io.github.ldxm666.parceldock.action.INGEST"
     private const val PREFS_NAME = "pickup_cfg"
@@ -39,6 +43,15 @@ object StoreClient {
     private var remotePrefs: SharedPreferences? = null
 
     var logger: ((String) -> Unit)? = null
+
+    /** Cross-package broadcasts must carry the module's signature permission on every SDK. */
+    fun registerModuleReceiver(ctx: Context, receiver: BroadcastReceiver, filter: IntentFilter) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            ctx.registerReceiver(receiver, filter, REQUEST_PERMISSION, null, Context.RECEIVER_EXPORTED)
+        } else {
+            ctx.registerReceiver(receiver, filter, REQUEST_PERMISSION, null)
+        }
+    }
 
     /** LSPosed remote preferences (module app writes "pickup_cfg", hooked app reads here). */
     fun attachModule(module: io.github.libxposed.api.XposedModule) {
@@ -221,6 +234,18 @@ object Capture {
     @Volatile
     var accountSupplier: (() -> AccountInfo?)? = null
 
+    /**
+     * UID reported by the hooked app's own account API (Cainiao Login.getUserId / PDD q1.e.X),
+     * never a heuristic value scanned out of a response body. Anything that binds captured data
+     * to an account — e.g. the Cainiao outbound code — must use this and nothing else.
+     * Empty when the app's login SDK cannot answer.
+     */
+    fun supplierUid(): String = try {
+        accountSupplier?.invoke()?.uid.orEmpty()
+    } catch (_: Throwable) {
+        ""
+    }
+
     fun syncFromSupplier() {
         val a = try {
             accountSupplier?.invoke()
@@ -257,7 +282,7 @@ object Capture {
         val sig = "account|$app|$uid|$currentLabel|$currentPhone"
         if (remember(sig)) {
             StoreClient.ingest(IngestPayload(app, uid, currentLabel, currentPhone, emptyList()))
-            logger?.invoke("account[$app]: uid=$uid label=$currentLabel")
+            logger?.invoke("account[$app] updated")
         }
     }
 
@@ -279,7 +304,7 @@ object Capture {
         StoreClient.ingest(
             IngestPayload(app = app, uid = uid, label = currentLabel, phone = currentPhone, token = token, tokenKind = kind)
         )
-        logger?.invoke("credential[$app]: uid=$uid kind=$kind len=${token.length}")
+        logger?.invoke("credential[$app] updated")
     }
 
     /** Called for every captured response body (already decrypted/decoded JSON text). */
@@ -290,7 +315,7 @@ object Capture {
             val f = JsonScan.scan(app, text)
             if (f.isEmpty) {
                 if (JsonScan.looksInteresting(text)) {
-                    logger?.invoke("scan-empty[$app/$source] len=${text.length} head=${text.take(260).replace('\n', ' ')}")
+                    logger?.invoke("scan-empty[$app] len=${text.length}")
                 }
                 return
             }
@@ -317,10 +342,14 @@ object Capture {
 
             val sig = buildString {
                 append(app).append('|').append(uid).append('|')
-                f.parcels.forEach { append(it.pickupCode).append(',').append(it.trackingNo).append(';') }
+                for (p in f.parcels) {
+                    append(p.pickupCode).append(',').append(p.trackingNo).append(',')
+                    append(p.status).append(',').append(p.stationName).append(',')
+                    append(p.carrier).append(',').append(p.shelf).append(',').append(p.barcode).append(';')
+                }
                 f.accounts.forEach { append(it.uid).append(',') }
             }
-            if (!remember(sig)) return
+            if (!remember(sha1Key(sig))) return
 
             val parcels: List<Parcel> = f.parcels.map {
                 it.copy(
@@ -332,13 +361,10 @@ object Capture {
             }
             StoreClient.ingest(IngestPayload(app = app, uid = uid, label = label, phone = phone, parcels = parcels))
             logger?.invoke(
-                "capture[$app/$source]: accounts=${f.accounts.size} parcels=${parcels.size} pickup=${parcels.count { it.pickupCode.isNotEmpty() }}" +
-                    " codes=${parcels.map { it.pickupCode }.filter { it.isNotEmpty() }.take(4)}" +
-                    " tracks=${parcels.map { it.trackingNo }.filter { it.isNotEmpty() }.take(4)}" +
-                    " stations=${parcels.map { it.stationName }.filter { it.isNotEmpty() }.take(2)}"
+                "capture[$app] parcels=${parcels.size} pickup=${parcels.count { it.pickupCode.isNotEmpty() }}"
             )
         } catch (t: Throwable) {
-            logger?.invoke("capture[$app/$source] failed: ${t.javaClass.simpleName}: ${t.message}")
+            logger?.invoke("capture[$app] failed: ${t.javaClass.simpleName}")
         }
     }
 

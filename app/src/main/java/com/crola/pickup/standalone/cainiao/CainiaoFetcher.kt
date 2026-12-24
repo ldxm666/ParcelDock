@@ -1,6 +1,7 @@
 package com.crola.pickup.standalone.cainiao
 
 import android.util.Log
+import com.crola.pickup.core.ParcelFields
 import com.crola.pickup.model.Parcel
 import org.json.JSONObject
 
@@ -44,6 +45,9 @@ object CainiaoFetcher {
         val listCount: Int = -1,
     )
 
+    private fun rejectsSession(code: String) = listOf("SESSION", "LOGIN", "ACCESS_DENIED", "USER_VALIDATE", "ILLEGAL_ACCESS")
+        .any { code.contains(it, ignoreCase = true) }
+
     private fun listVariants(): List<JSONObject> = listOf(
         JSONObject()
             .put("appName", "cainiao")
@@ -56,23 +60,13 @@ object CainiaoFetcher {
         JSONObject(),
     )
 
-    /**
-     * Pickup-code related query endpoints. None of them takes a station argument in its
-     * smali request class except positionName/verifyVersion, so a bare call tells us
-     * whether a logged-in Taobao session is enough or a station id is mandatory.
-     */
-    private fun pickupDiagnostics(): List<Pair<String, JSONObject>> = listOf(
-        "mtop.cainiao.nbpickup.identitycode.get.cn" to JSONObject(),
-        "mtop.cainiao.nbpickup.phone.pickup.package.get.cn" to JSONObject(),
-        "mtop.cainiao.nbpickup.phone.pickup.code.get.cn" to JSONObject(),
-    )
-
     fun fetch(auth: TaobaoAuth): Outcome {
         val client = MtopClient(auth.cookieHeader)
         val probes = ArrayList<String>()
         var error: String? = null
         var tokenIssued = false
         var sessionCount = -1
+        var denied = false
 
         // Probe: tells us whether the cookie2 session is accepted, and warms _m_h5_tk if the
         // gateway wants to hand one out.
@@ -81,11 +75,14 @@ object CainiaoFetcher {
             tokenIssued = tokenIssued || session.tokenIssued
             probes.add("session=${session.retCode.ifEmpty { "?" }}")
             sessionCount = session.json?.optJSONObject("data")?.optInt("result", -1) ?: -1
-            Log.d(TAG, "session probe ret=${session.retText()} count=$sessionCount")
+            denied = rejectsSession(session.retCode)
         } catch (t: Throwable) {
-            error = t.message ?: t.javaClass.simpleName
+            error = t.javaClass.simpleName
             Log.w(TAG, "session probe threw: $error")
         }
+
+        if (denied) return Outcome(auth, API_SESSION, "1.0", "登录已失效", false, emptyList(),
+            "请重新登录淘宝", probes, tokenIssued, sessionCount)
 
         val found = ArrayList<Parcel>()
         var chosen: MtopResult? = null
@@ -106,10 +103,10 @@ object CainiaoFetcher {
             val r = client.call(API_LIST_PDS, API_LIST_VERSION, page)
             tokenIssued = tokenIssued || r.tokenIssued
             pdsRet = r.retText()
-            pdsOk = r.ok
+            denied = rejectsSession(r.retCode)
+            pdsOk = r.ok && r.json?.optJSONObject("data")?.optJSONArray("packages") != null
             probes.add("pds=${r.retCode.ifEmpty { "?" }}")
-            Log.d(TAG, "pds list ret=$pdsRet")
-            if (r.ok) {
+            if (pdsOk) {
                 val data = r.json?.optJSONObject("data")
                 val totalPage = data?.optInt("totalPage", 1) ?: 1
                 val firstPackages = data?.optJSONArray("packages")
@@ -132,12 +129,12 @@ object CainiaoFetcher {
                 }
             }
         } catch (t: Throwable) {
-            error = t.message ?: t.javaClass.simpleName
+            error = t.javaClass.simpleName
             Log.w(TAG, "pds list threw: $error")
         }
 
-        // Fallback: old experimental call (needs packageIdList, kept so the probe still says why it fails).
-        if (found.isEmpty()) {
+        // An empty successful list is a valid result. No additional requests on session errors.
+        if (!denied && !pdsOk && found.isEmpty()) {
             for (variant in listVariants()) {
                 try {
                     val r = client.call(API_LIST, API_LIST_VERSION, variant)
@@ -153,7 +150,7 @@ object CainiaoFetcher {
                         code.contains("ACCOUNT")
                     ) break
                 } catch (t: Throwable) {
-                    error = t.message ?: t.javaClass.simpleName
+                    error = t.javaClass.simpleName
                     Log.w(TAG, "list call threw: $error")
                     break
                 }
@@ -163,36 +160,12 @@ object CainiaoFetcher {
             }
         }
 
-        // Diagnostics only when the list call did not give us anything.
-        if (found.isEmpty() && auth.hasLogin) {
-            for ((api, body) in pickupDiagnostics()) {
-                try {
-                    val r = client.call(api, "1.0", body)
-                    tokenIssued = tokenIssued || r.tokenIssued
-                    val short = api.removePrefix("mtop.cainiao.")
-                    probes.add("$short=${r.retCode.ifEmpty { "?" }}")
-                    if (r.ok) {
-                        found.addAll(ParcelParser.parse(r.json, auth.uid, auth.label, System.currentTimeMillis()))
-                    }
-                } catch (t: Throwable) {
-                    error = t.message ?: t.javaClass.simpleName
-                    Log.w(TAG, "diag $api threw: $error")
-                }
-            }
-            Log.d(TAG, "pickup diagnostics: ${probes.joinToString(" / ")}")
-        }
-
-        val parcels = found.distinctBy { it.key }
-        Log.d(
-            TAG,
-            "fetch done ok=${pdsOk || chosen?.ok == true} ret=${pdsRet ?: chosen?.retText()} parcels=${parcels.size} " +
-                "cookies=${client.cookieNames().size} hasLogin=${auth.hasLogin} count=$sessionCount",
-        )
+        val parcels = ParcelFields.combine(found)
         return Outcome(
             auth = auth,
             api = if (pdsOk) API_LIST_PDS else API_LIST,
             version = API_LIST_VERSION,
-            ret = pdsRet ?: chosen?.retText() ?: "(no response)",
+            ret = chosen?.retText() ?: pdsRet ?: "(no response)",
             ok = pdsOk || chosen?.ok == true,
             parcels = parcels,
             error = error,

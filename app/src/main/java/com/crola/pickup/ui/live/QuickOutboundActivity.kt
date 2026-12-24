@@ -67,6 +67,11 @@ import com.crola.pickup.ui.OutboundChannel
 import com.crola.pickup.ui.ParcelUi
 import com.crola.pickup.ui.PickupController
 import com.crola.pickup.ui.barcode.Code128Barcode
+import com.crola.pickup.ui.barcode.StationShortcut
+import com.crola.pickup.ui.barcode.currentOutboundInfo
+import com.crola.pickup.ui.barcode.openCainiaoStation
+import androidx.lifecycle.compose.LifecycleResumeEffect
+import com.crola.pickup.store.IngestHandler
 import com.crola.pickup.ui.components.ActionButton
 import com.crola.pickup.ui.components.TinyTag
 import com.crola.pickup.ui.theme.PickupIcons
@@ -167,19 +172,16 @@ private fun QuickOutboundOverlay(
         }
     }
 
-    LaunchedEffect(Unit) {
-        controller.refresh(initial = true)
-    }
-
-    LaunchedEffect(controller.loading, channel) {
-        if (!controller.loading) {
-            controller.ensureOutboundFresh(context, channel)
-            val other = if (channel == OutboundChannel.CAINIAO) OutboundChannel.PDD else OutboundChannel.CAINIAO
-            controller.ensureOutboundFresh(context, other)
+    LifecycleResumeEffect(controller) {
+        val reload: () -> Unit = {
+            scope.launch { controller.refresh(initial = controller.loading, silent = true) }
         }
+        IngestHandler.addDataListener(reload)
+        reload()
+        onPauseOrDispose { IngestHandler.removeDataListener(reload) }
     }
 
-    val info = controller.outboundInfo(channel)
+    val info = currentOutboundInfo(controller, channel)
     val refreshing = controller.isRefreshingOutbound(channel)
     val readyParcels = controller.defaultReady
 
@@ -332,7 +334,7 @@ private fun QuickOutboundOverlay(
                                     text = if (channel == OutboundChannel.PDD) {
                                         "暂无拼多多出库码，点右上角刷新或先登录拼多多"
                                     } else {
-                                        "暂无菜鸟出库码，点右上角刷新或先登录菜鸟/淘宝"
+                                        info.sourceLabel
                                     },
                                     style = Type.caption,
                                     color = Color(0xFF666666),
@@ -342,6 +344,10 @@ private fun QuickOutboundOverlay(
                         }
                     }
                 }
+            }
+
+            if (channel == OutboundChannel.CAINIAO) {
+                StationShortcut { openCainiaoStation(context) }
             }
 
             // Waiting pickup codes quick tray (so user can check codes & mark picked right after scanning!)

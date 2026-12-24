@@ -29,13 +29,30 @@ object PddHooks {
     private const val APP = "pdd"
 
     private const val CB_CLASS = "com.xunmeng.pinduoduo.basekit.http.callback.CommonCallback"
+    private const val NEW_SHIPPING = "com.xunmeng.pinduoduo.express.entry.NewShipping"
     private const val SEND_INFO = "com.xunmeng.pinduoduo.express.entry.NewShipping\$CabinetSendInfo"
     private const val CABINET_RESULT = "com.xunmeng.pinduoduo.express.entry.CabinetInfo\$Result"
     private const val CARD_HOLDER = "qx1.o"
     private const val PDD_USER = "q1.e"
 
+    @Volatile private var userXMethod: java.lang.reflect.Method? = null
+    @Volatile private var userDMethod: java.lang.reflect.Method? = null
+    @Volatile private var userRMethod: java.lang.reflect.Method? = null
+    @Volatile private var cachedUid: String = ""
+    @Volatile private var cachedToken: String = ""
+    @Volatile private var cachedNick: String = ""
+
+    private val inSessionRead = object : ThreadLocal<Boolean>() {
+        override fun initialValue(): Boolean = false
+    }
+
+    private val pddWorker = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+        Thread(r, "pickup-pdd").apply { isDaemon = true }
+    }
+
     fun install(module: XposedModule, cl: ClassLoader) {
         val done = ArrayList<String>()
+        done += hookDeviceProfile(module, cl)
         done += hookCallbacks(module, cl)
         done += hookGson(module, cl)
         done += hookJsonObject(module, cl)
@@ -44,11 +61,90 @@ object PddHooks {
         done += hookDebugHeaders(module, cl)
         done += hookDeviceEnv(module, cl)
         done += hookRealHeaders(module, cl)
-        done += hookHttpParams(module, cl)
-        done += hookSignInputs(module, cl)
-        done += hookSignMap(module, cl)
         ensureBroker(module, cl)
         module.log(Log.INFO, TAG, "PddHooks installed: $done")
+    }
+
+    /**
+     * 平板设备画像伪装（SpoofMyDevice 风格）——只换「设备类别」，不换「设备身份」。
+     *
+     * 为什么改 Build 静态字段、而不是 hook SystemProperties：
+     *   PDD 读机型走的是 Java 层 `sget-object Landroid/os/Build;.MODEL`（classes6.dex 实测：
+     *   com.xunmeng.pinduoduo.user_agent.c.c() 拼 WebView UA =
+     *   "Mozilla/5.0 (Linux; Android " + Build.VERSION.RELEASE + "; " + Build.MODEL +
+     *   " Build/" + Build.ID + "; wv)"；PDDUserAgentConfig 拿 RELEASE/MODEL/ID/DISPLAY/FINGERPRINT
+     *   去匹配 Network.special_webview_ua_list 等机型名单；kv2.d0 取屏幕尺寸），
+     *   不是 SystemProperties.get（那是 native 方法，Xposed 挂不上，且改它还会波及 native 侧读取）。
+     *   Build 的字段是 static final，字段读取本身无法 hook，只能反射直接改值。
+     *
+     * 调用方分支验证：受影响的两处调用方都只是字符串拼接 / TextUtils.equals 比较，写进去的都是
+     *   非空 String，不改变返回类型与 null 语义，不会引入 NPE 或分支变化。
+     *
+     * 屏幕尺寸只填调用方传进来的 out 参数（Display.getRealSize / getRealMetrics），
+     *   不动 Resources.getDisplayMetrics() 的实时 metrics，也不 hook Display.getMetrics ——
+     *   后两者参与 PDD 的界面排版，改了会把 1080px 真机按 2560px 排版。
+     *
+     * 未做（风险大于收益，详见 DeviceProfile 注释）：
+     *   - ANDROID_ID / TelephonyManager：PDD 的 device_id 由 gc2.c.D() 派生，改了等于换设备 → 54011；
+     *   - Build.VERSION.RELEASE / SDK_INT：SDK_INT 会被内联，硬改 RELEASE 只会造出矛盾组合；
+     *   - Configuration.smallestScreenWidthDp：参与布局分档，改了会切到平板布局。
+     */
+    private fun hookDeviceProfile(module: XposedModule, cl: ClassLoader): List<String> {
+        val out = ArrayList<String>()
+        if (!DeviceProfile.SPOOF_ENABLED) {
+            module.log(Log.INFO, TAG, "device profile spoof disabled")
+            return out
+        }
+        // 1) Build 静态字段：必须在 PDD 业务类读它们之前完成（onPackageLoaded 早于 Application.onCreate）
+        try {
+            val fields = DeviceProfile.applyBuildFields()
+            if (fields.isNotEmpty()) {
+                out.add("Build(${fields.joinToString("/")})")
+                module.log(Log.INFO, TAG, "device profile build fields: ${fields.joinToString(",")} err=${DeviceProfile.lastError} why=${DeviceProfile.lastWriteError}")
+            } else {
+                module.log(Log.WARN, TAG, "device profile: Build fields not rewritten")
+            }
+        } catch (t: Throwable) {
+            module.log(Log.WARN, TAG, "device profile build spoof skipped: $t")
+        }
+        // 2) 屏幕尺寸：out 参数回填
+        try {
+            val m = android.view.Display::class.java.getDeclaredMethod(
+                "getRealSize", android.graphics.Point::class.java,
+            )
+            module.hook(m).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept { chain ->
+                val r = chain.proceed()
+                try {
+                    val p = chain.getArg(0) as? android.graphics.Point
+                    val d = chain.getThisObject() as? android.view.Display
+                    if (p != null) DeviceProfile.fillSize(p, d?.rotation ?: 0)
+                } catch (_: Throwable) {
+                }
+                r
+            }
+            out.add("Display.getRealSize")
+        } catch (t: Throwable) {
+            module.log(Log.WARN, TAG, "Display.getRealSize hook skipped: $t")
+        }
+        try {
+            val m = android.view.Display::class.java.getDeclaredMethod(
+                "getRealMetrics", android.util.DisplayMetrics::class.java,
+            )
+            module.hook(m).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept { chain ->
+                val r = chain.proceed()
+                try {
+                    val dm = chain.getArg(0) as? android.util.DisplayMetrics
+                    val d = chain.getThisObject() as? android.view.Display
+                    if (dm != null) DeviceProfile.fillMetrics(dm, d?.rotation ?: 0)
+                } catch (_: Throwable) {
+                }
+                r
+            }
+            out.add("Display.getRealMetrics")
+        } catch (t: Throwable) {
+            module.log(Log.WARN, TAG, "Display.getRealMetrics hook skipped: $t")
+        }
+        return out
     }
 
     /**
@@ -168,21 +264,14 @@ object PddHooks {
                         }
                         val at = known["AccessToken"].orEmpty()
                         if (at.isNotEmpty() && accessTokenRef.getAndSet(at) != at) {
+                            cachedToken = at
                             StoreClient.ingest(
                                 com.crola.pickup.model.IngestPayload(app = APP, uid = "", accessToken = at)
                             )
                             module.log(Log.INFO, TAG, "AccessToken captured len=${at.length}")
-                            // Also bind AccessToken to the active account UID from pinUserFile so
-                            // ParcelDock immediately gets a full PDD credential even without manual login.
-                            readPinUserFile()?.let { (fileUid, fileTok) ->
-                                val effTok = fileTok.ifEmpty { at }
-                                if (fileUid.isNotEmpty() && effTok.isNotEmpty()) {
-                                    Capture.onAccount(APP, fileUid, logger = { msg -> module.log(Log.INFO, TAG, msg) })
-                                    Capture.onCredential(APP, fileUid, effTok, "pdd_access_token") { msg ->
-                                        module.log(Log.INFO, TAG, msg)
-                                    }
-                                }
-                            }
+                            // Bind AccessToken to the active account UID asynchronously on pddWorker
+                            // so OkHttp interceptor threads never recurse into q1.e.X() or touch disk.
+                            scheduleSessionSync(module, cachedUid, explicitToken = at)
                         }
                     }
                 } catch (t: Throwable) {
@@ -248,29 +337,19 @@ object PddHooks {
                     val reqId = intent.getStringExtra("id") ?: ""
                     val rawBody = intent.getStringExtra("body") ?: ""
                     val clean = intent.getBooleanExtra("clean", false)
-                    module.log(Log.INFO, TAG, "broker recv id=$reqId kind=$kind mobile=$mobile rawLen=${rawBody.length} clean=$clean")
+                    module.log(Log.INFO, TAG, "broker request received")
                     Thread {
                         val result = try {
                             brokerLogin(ctx, kind, mobile, code, rawBody, clean)
                         } catch (t: Throwable) {
                             "error=${t.javaClass.simpleName}:${t.message}"
                         }
-                        module.log(Log.INFO, TAG, "broker result id=$reqId $result")
+                        module.log(Log.INFO, TAG, "broker request finished")
                         StoreClient.pushConfigValue(BROKER_RESULT_KEY, "$reqId|$result")
                     }.start()
                 }
             }
-            try {
-                val m = android.content.Context::class.java.getMethod(
-                    "registerReceiver",
-                    android.content.BroadcastReceiver::class.java,
-                    android.content.IntentFilter::class.java,
-                    Int::class.javaPrimitiveType,
-                )
-                m.invoke(ctx, receiver, filter, 2) // RECEIVER_EXPORTED
-            } catch (t: Throwable) {
-                ctx.registerReceiver(receiver, filter)
-            }
+            StoreClient.registerModuleReceiver(ctx, receiver, filter)
             module.log(Log.INFO, TAG, "login broker registered")
         } catch (t: Throwable) {
             brokerStarted.set(false)
@@ -697,10 +776,27 @@ object PddHooks {
     private val lastPddIdentityRef = java.util.concurrent.atomic.AtomicReference("")
 
     private fun handle(module: XposedModule, source: String, text: String) {
-        if (text.contains("identification_code")) {
-            capturePassiveIdentityCode(module, text)
+        val hasIdentity = text.contains("identification_code")
+        if (!hasIdentity && !com.crola.pickup.core.JsonScan.looksInteresting(text)) return
+        val run = {
+            if (hasIdentity) capturePassiveIdentityCode(module, text)
+            Capture.onJson(APP, source, text) { msg -> module.log(Log.INFO, TAG, msg) }
         }
-        Capture.onJson(APP, source, text) { msg -> module.log(Log.INFO, TAG, msg) }
+        val onMain = try {
+            android.os.Looper.getMainLooper().isCurrentThread
+        } catch (_: Throwable) {
+            false
+        }
+        if (onMain) {
+            pddWorker.execute {
+                try {
+                    run()
+                } catch (_: Throwable) {
+                }
+            }
+        } else {
+            run()
+        }
     }
 
     /** Passively captures PDD's outbound identity barcode from trackbox responses (never logs code). */
@@ -838,21 +934,69 @@ object PddHooks {
 
     private fun looksLikePddLogisticsJson(s: String): Boolean =
         s.contains("\"pick_code\"") ||
+            s.contains("\"verify_code\"") ||
+            s.contains("\"sign_code\"") ||
             s.contains("\"pickupCodeTip\"") ||
             s.contains("\"combine_track_list\"") ||
             s.contains("\"package_list\"") ||
             s.contains("\"package_out_list\"") ||
             s.contains("\"cabinet_info\"") ||
             s.contains("\"identification_code\"") ||
-            (s.contains("\"tracking_number\"") && s.contains("\"traces\""))
+            (s.contains("\"tracking_number\"") && (s.contains("\"traces\"") || s.contains("\"shipping_name\"") || s.contains("\"station")))
 
-    /** Inspects deserialized PDD cabinet POJOs AFTER Gson finishes populating their fields. */
+    /** Inspects deserialized PDD express POJOs AFTER Gson finishes populating their fields. */
     private fun inspectModelResult(module: XposedModule, obj: Any?) {
         if (obj == null) return
         val name = obj.javaClass.name
-        if (name != SEND_INFO && name != CABINET_RESULT) return
+        if (name != SEND_INFO && name != CABINET_RESULT && name != NEW_SHIPPING) return
         try {
-            if (name == SEND_INFO) {
+            if (name == NEW_SHIPPING) {
+                val tn = field(obj, "trackingNumber")
+                val cab = rawField(obj, "cabinetInfo")
+                val cabCode = if (cab != null) field(cab, "code") else ""
+                if (tn.isEmpty() && cabCode.isEmpty()) return
+                val o = JSONObject()
+                if (tn.isNotEmpty()) o.put("tracking_number", tn)
+                val carrier = field(obj, "shippingName")
+                if (carrier.isNotEmpty()) o.put("shipping_name", carrier)
+                val orderSn = field(obj, "orderSn")
+                if (orderSn.isNotEmpty()) o.put("order_sn", orderSn)
+                val phone = field(obj, "phone")
+                if (phone.isNotEmpty()) o.put("phone", phone)
+                if (cab != null) {
+                    val co = JSONObject()
+                    if (cabCode.isNotEmpty()) co.put("verify_code", cabCode)
+                    val addr = field(cab, "address")
+                    if (addr.isNotEmpty()) co.put("cabinet_address", addr)
+                    val vnAddr = field(cab, "vnCabinetAddress")
+                    if (vnAddr.isNotEmpty()) co.put("vn_cabinet_address", vnAddr)
+                    val vn = field(cab, "virtualNumber")
+                    if (vn.isNotEmpty()) co.put("virtual_number", vn)
+                    if (co.length() > 0) o.put("cabinet_info", co)
+                }
+                val signInfo = rawField(obj, "signCodeInfo")
+                if (signInfo != null) {
+                    val sc = field(signInfo, "f31630a").ifEmpty { field(signInfo, "signCode") }
+                    if (sc.isNotEmpty()) o.put("sign_code_info", JSONObject().put("sign_code", sc))
+                }
+                val tracesObj = rawField(obj, "traces") as? List<*>
+                if (!tracesObj.isNullOrEmpty()) {
+                    val arr = JSONArray()
+                    for (tr in tracesObj.take(3)) {
+                        if (tr == null) continue
+                        val to = JSONObject()
+                        val tag = field(tr, "statusTag").ifEmpty { field(tr, "status") }
+                        val info = field(tr, "info")
+                        val time = field(tr, "time")
+                        if (tag.isNotEmpty()) to.put("statusTag", tag)
+                        if (info.isNotEmpty()) to.put("info", info)
+                        if (time.isNotEmpty()) to.put("time", time)
+                        if (to.length() > 0) arr.put(to)
+                    }
+                    if (arr.length() > 0) o.put("traces", arr)
+                }
+                handle(module, "model.NewShipping", JSONObject().put("shipping", o).toString())
+            } else if (name == SEND_INFO) {
                 val code = field(obj, "code")
                 if (code.isNotEmpty()) {
                     val o = JSONObject()
@@ -914,24 +1058,32 @@ object PddHooks {
             null
         }
         var xMethod: java.lang.reflect.Method? = null
+        val dMethod = try {
+            userCls?.getDeclaredMethod("D")
+        } catch (_: Throwable) {
+            null
+        }
         val rMethod = try {
             userCls?.getDeclaredMethod("R")
         } catch (_: Throwable) {
             null
         }
+        userDMethod = dMethod
+        userRMethod = rMethod
         if (userCls != null) {
             try {
                 val x = userCls.getDeclaredMethod("X")
                 xMethod = x
+                userXMethod = x
+                // HOT PATH (called thousands of times/sec on PDD's main thread after login):
+                // NEVER call userXMethod / readPinUserFile / IPC synchronously here! Only
+                // observe uid changes in O(1) memory and hand off session sync to pddWorker.
                 module.hook(x).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept { chain ->
                     val r = chain.proceed()
                     val uid = r as? String
-                    if (!uid.isNullOrEmpty()) {
-                        Capture.onAccount(APP, uid, logger = logger)
-                        readPinUserFile()?.let { (fileUid, token) ->
-                            val effUid = fileUid.ifEmpty { uid }
-                            if (token.isNotEmpty()) Capture.onCredential(APP, effUid, token, "pdd_access_token", logger)
-                        }
+                    if (!uid.isNullOrEmpty() && uid != cachedUid && inSessionRead.get() != true) {
+                        cachedUid = uid
+                        scheduleSessionSync(module, uid)
                     }
                     r
                 }
@@ -947,24 +1099,14 @@ object PddHooks {
                 module.hook(j).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept { chain ->
                     val r = chain.proceed()
                     // (access_token, uid, uin, login_time, bool) — never log access_token.
-                    val uidArg = chain.getArg(1) as? String
-                    val uinArg = chain.getArg(2) as? String
-                    var uid = uidArg ?: ""
-                    if (uid.isEmpty()) {
-                        uid = try {
-                            (xMethod?.invoke(null) as? String) ?: ""
-                        } catch (_: Throwable) {
-                            ""
-                        }
-                    }
-                    if (uid.isEmpty()) uid = uinArg ?: ""
-                    if (uid.isNotEmpty()) {
-                        Capture.onAccount(APP, uid, logger = logger)
-                        // access_token is arg 0 of j(access_token, uid, uin, login_time, z).
-                        val token = chain.getArg(0) as? String
-                        if (!token.isNullOrEmpty()) {
-                            Capture.onCredential(APP, uid, token, "pdd_access_token", logger)
-                        }
+                    val tokenArg = (chain.getArg(0) as? String).orEmpty().trim()
+                    val uidArg = (chain.getArg(1) as? String).orEmpty().trim()
+                    val uinArg = (chain.getArg(2) as? String).orEmpty().trim()
+                    val uid = uidArg.ifEmpty { cachedUid }.ifEmpty { uinArg }
+                    if (uid.isNotEmpty()) cachedUid = uid
+                    if (tokenArg.isNotEmpty()) cachedToken = tokenArg
+                    if (uid.isNotEmpty() || tokenArg.isNotEmpty()) {
+                        scheduleSessionSync(module, uid, explicitToken = tokenArg)
                     }
                     r
                 }
@@ -973,61 +1115,103 @@ object PddHooks {
                 module.log(Log.WARN, TAG, "q1.e.j hook skipped: $t")
             }
         }
-        // Account supplier: read uid/nickname lazily whenever a response is captured,
-        // falling back to plaintext pinUserFile when q1.e.X() is unavailable or changes.
+        // Account supplier: pure lock-free in-memory read (never recurses into q1.e.X() or does
+        // disk I/O on caller threads).
         Capture.accountSupplier = {
+            val uid = cachedUid
+            if (uid.isEmpty()) null else AccountInfo(APP, uid, cachedNick, "")
+        }
+        // Proactive startup sync: after PDD finishes boot, read the logged-in account + live App
+        // AccessToken on pddWorker and push to ParcelDock (zero kickout, zero main-thread work).
+        StoreClient.addAppReadyListener {
+            pddWorker.execute {
+                try {
+                    Thread.sleep(1500L)
+                    syncSessionNow(module, fallbackUid = cachedUid, explicitToken = cachedToken, allowInvokeX = true)
+                } catch (_: Throwable) {
+                }
+            }
+        }
+        out.add("pddSession.proactive")
+        return out
+    }
+
+    private fun scheduleSessionSync(module: XposedModule, fallbackUid: String, explicitToken: String = "") {
+        pddWorker.execute {
             try {
-                val pinData = readPinUserFile()
-                val uid = ((xMethod?.invoke(null) as? String).orEmpty()).ifEmpty { pinData?.first.orEmpty() }
-                val nick = try {
-                    (rMethod?.invoke(null) as? String) ?: ""
+                syncSessionNow(
+                    module = module,
+                    fallbackUid = fallbackUid,
+                    explicitToken = explicitToken,
+                    allowInvokeX = fallbackUid.isEmpty() && cachedUid.isEmpty(),
+                )
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    private fun syncSessionNow(
+        module: XposedModule,
+        fallbackUid: String,
+        explicitToken: String = "",
+        allowInvokeX: Boolean = false,
+    ) {
+        val logger: (String) -> Unit = { msg -> module.log(Log.INFO, TAG, msg) }
+        val (uid, tokRead, nick) = readAppSession(fallbackUid = fallbackUid, allowInvokeX = allowInvokeX)
+        val effUid = uid.ifEmpty { fallbackUid }.ifEmpty { cachedUid }
+        val effTok = explicitToken.ifEmpty { tokRead }.ifEmpty { cachedToken }
+        if (effUid.isNotEmpty()) cachedUid = effUid
+        if (effTok.isNotEmpty()) cachedToken = effTok
+        if (nick.isNotEmpty()) cachedNick = nick
+        if (effUid.isNotEmpty()) {
+            Capture.onAccount(APP, effUid, cachedNick, "", logger = logger)
+            if (effTok.isNotEmpty()) {
+                Capture.onCredential(APP, effUid, effTok, "pdd_access_token", logger)
+            }
+        }
+    }
+
+    /**
+     * Reads `(uid, accessToken, nickname)` from PDD's in-memory `q1.e` (`D()` / `R()`, and `X()`
+     * ONLY when [allowInvokeX] is true and guarded against re-entrancy), falling back to
+     * plaintext `pinUserFile` only when memory lacks uid or token.
+     */
+    private fun readAppSession(
+        fallbackUid: String = "",
+        allowInvokeX: Boolean = false,
+    ): Triple<String, String, String> {
+        if (inSessionRead.get() == true) {
+            return Triple(fallbackUid.ifEmpty { cachedUid }, cachedToken, cachedNick)
+        }
+        inSessionRead.set(true)
+        return try {
+            var uid = fallbackUid.ifEmpty { cachedUid }
+            if (uid.isEmpty() && allowInvokeX) {
+                uid = try {
+                    (userXMethod?.invoke(null) as? String).orEmpty().trim()
                 } catch (_: Throwable) {
                     ""
                 }
-                if (pinData != null) {
-                    val (fileUid, token) = pinData
-                    val effUid = fileUid.ifEmpty { uid }
-                    if (effUid.isNotEmpty() && token.isNotEmpty()) {
-                        Capture.onCredential(APP, effUid, token, "pdd_access_token", logger)
-                    }
-                }
-                if (uid.isEmpty()) null else AccountInfo(APP, uid, nick, "")
-            } catch (_: Throwable) {
-                null
             }
+            var tok = try {
+                (userDMethod?.invoke(null) as? String).orEmpty().trim()
+            } catch (_: Throwable) {
+                ""
+            }
+            val nick = try {
+                (userRMethod?.invoke(null) as? String).orEmpty().trim()
+            } catch (_: Throwable) {
+                ""
+            }
+            if (uid.isEmpty() || tok.isEmpty()) {
+                val pinData = readPinUserFile()
+                if (uid.isEmpty()) uid = pinData?.first.orEmpty()
+                if (tok.isEmpty()) tok = pinData?.second.orEmpty()
+            }
+            Triple(uid, tok, nick)
+        } finally {
+            inSessionRead.set(false)
         }
-        // Proactive startup sync: as soon as PDD's Application context is ready, push the logged-in
-        // account + pinUserFile AccessToken to ParcelDock immediately so Hook-only users get full
-        // parcel sync even without manually logging into PDD inside ParcelDock.
-        StoreClient.addAppReadyListener {
-            Thread {
-                try {
-                    Thread.sleep(1200L)
-                    val pinData = readPinUserFile()
-                    val uidFromMethod = try {
-                        (xMethod?.invoke(null) as? String).orEmpty()
-                    } catch (_: Throwable) {
-                        ""
-                    }
-                    val nick = try {
-                        (rMethod?.invoke(null) as? String).orEmpty()
-                    } catch (_: Throwable) {
-                        ""
-                    }
-                    val uid = uidFromMethod.ifEmpty { pinData?.first.orEmpty() }
-                    val token = pinData?.second.orEmpty()
-                    if (uid.isNotEmpty()) {
-                        Capture.onAccount(APP, uid, nick, "", logger)
-                        if (token.isNotEmpty()) {
-                            Capture.onCredential(APP, uid, token, "pdd_access_token", logger)
-                        }
-                    }
-                } catch (_: Throwable) {
-                }
-            }.start()
-        }
-        out.add("pinUserFile.proactive")
-        return out
     }
 
     /** Reads PDD's plaintext pinUserFile ({access_token, uid, uin}) from inside the app process. */
@@ -1045,17 +1229,19 @@ object PddHooks {
         }
     }
 
-    private fun field(obj: Any, name: String): String {
+    private fun rawField(obj: Any, name: String): Any? {
         var c: Class<*>? = obj.javaClass
         while (c != null) {
             try {
                 val f = c.getDeclaredField(name)
                 f.isAccessible = true
-                return f.get(obj)?.toString() ?: ""
+                return f.get(obj)
             } catch (_: NoSuchFieldException) {
                 c = c.superclass
             }
         }
-        return ""
+        return null
     }
+
+    private fun field(obj: Any, name: String): String = rawField(obj, name)?.toString() ?: ""
 }

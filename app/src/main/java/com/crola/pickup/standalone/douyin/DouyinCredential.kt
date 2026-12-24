@@ -1,10 +1,11 @@
 package com.crola.pickup.standalone.douyin
 
-import android.webkit.CookieManager
+import com.crola.pickup.model.Apps
+import com.crola.pickup.store.CredentialRow
 import org.json.JSONObject
 
 /**
- * Serializes & restores Douyin Mall WebView cookie snapshots in `PickupDb.credentials("douyin")`
+ * Stores user-approved ParcelDock sign-ins in `PickupDb.credentials("douyin")`
  * with `kind = "douyin_cookie"`. Cookie values are never logged or rendered.
  */
 object DouyinCredential {
@@ -42,42 +43,13 @@ object DouyinCredential {
         }
     }
 
-    fun count(token: String?): Int = parse(token).size
-
-    fun apply(cookies: Map<String, String>) {
-        if (cookies.isEmpty()) return
-        val manager = CookieManager.getInstance()
-        for (url in DouyinCookies.COOKIE_URLS) {
-            val domainAttr = when {
-                url.contains(".douyin.com") -> "; Domain=.douyin.com; Path=/"
-                url.contains(".jinritemai.com") -> "; Domain=.jinritemai.com; Path=/"
-                url.contains(".ecombdapi.com") -> "; Domain=.ecombdapi.com; Path=/"
-                url.contains(".snssdk.com") -> "; Domain=.snssdk.com; Path=/"
-                else -> "; Path=/"
-            }
-            for ((name, value) in cookies) {
-                try {
-                    manager.setCookie(url, "$name=$value$domainAttr")
-                } catch (_: Throwable) {
-                }
-            }
-        }
-        manager.flush()
+    /** Saved accounts are used directly. Never inject them into a WebView. */
+    fun savedAccount(row: CredentialRow): DouyinAuth? {
+        if (row.app != Apps.DOUYIN || row.uid.isBlank() || row.kind != KIND_DOUYIN_COOKIE) return null
+        return DouyinAuth.from(parse(row.token), row.uid, row.label)
+            .takeIf { it.hasLogin && it.cookieHeader.isNotBlank() && it.uid == row.uid }
     }
 
-    fun replaceAll(cookies: Map<String, String>, onDone: () -> Unit = {}) {
-        val manager = CookieManager.getInstance()
-        manager.removeAllCookies {
-            apply(cookies)
-            onDone()
-        }
-    }
-
-    fun clear(onDone: () -> Unit = {}) {
-        val manager = CookieManager.getInstance()
-        manager.removeAllCookies {
-            manager.flush()
-            onDone()
-        }
-    }
+    fun firstAvailable(rows: List<CredentialRow>): DouyinAuth? =
+        rows.firstNotNullOfOrNull(::savedAccount)
 }

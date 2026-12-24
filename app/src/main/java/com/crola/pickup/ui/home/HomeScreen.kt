@@ -101,6 +101,7 @@ import com.crola.pickup.ui.appColor
 import com.crola.pickup.ui.barcode.EditOutboundCodeDialog
 import com.crola.pickup.ui.barcode.FullscreenBarcodeDialog
 import com.crola.pickup.ui.barcode.GlobalOutboundCard
+import com.crola.pickup.ui.barcode.currentOutboundInfo
 import com.crola.pickup.ui.components.ActionButton
 import com.crola.pickup.ui.components.CircleIconButton
 import com.crola.pickup.ui.components.ConfirmDialog
@@ -136,6 +137,7 @@ private val EmptyBarWidths = floatArrayOf(
 @Composable
 fun HomeScreen(
     controller: PickupController,
+    active: Boolean,
     onOpenParcel: (ParcelUi) -> Unit,
     onOpenSettings: () -> Unit,
     bottomReserve: Dp,
@@ -216,19 +218,10 @@ fun HomeScreen(
     val selectedAccount = remember(accounts, selectedUid) { accounts.firstOrNull { it.uid == selectedUid } }
 
     // Keep the outbound barcode channel aligned when the user switches to a Cainiao or PDD account.
-    LaunchedEffect(selectedAccount?.app) {
+    LaunchedEffect(selectedAccount?.app, selectedUid) {
         when (selectedAccount?.app) {
             Apps.CAINIAO -> outboundChannel = OutboundChannel.CAINIAO
             Apps.PDD -> outboundChannel = OutboundChannel.PDD
-        }
-    }
-
-    // Automatically fetch/renew both Cainiao and PDD outbound identity codes directly from saved login state.
-    LaunchedEffect(loading, outboundChannel, controller.credentials) {
-        if (!loading) {
-            controller.ensureOutboundFresh(context, outboundChannel)
-            val other = if (outboundChannel == OutboundChannel.CAINIAO) OutboundChannel.PDD else OutboundChannel.CAINIAO
-            controller.ensureOutboundFresh(context, other)
         }
     }
 
@@ -241,7 +234,10 @@ fun HomeScreen(
         }
     }
 
-    val currentOutbound = controller.outboundInfo(outboundChannel)
+    val currentOutbound = currentOutboundInfo(controller, outboundChannel, active && outboundExpanded)
+    LaunchedEffect(currentOutbound.code.isEmpty(), outboundChannel, selectedUid) {
+        if (currentOutbound.code.isEmpty()) showFullscreenBarcode = false
+    }
     val topInset = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
     val bottomInset = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
 
@@ -320,7 +316,6 @@ fun HomeScreen(
                     onSelectChannel = { ch ->
                         outboundChannel = ch
                         if (!outboundExpanded) outboundExpanded = true
-                        scope.launch { controller.ensureOutboundFresh(context, ch) }
                     },
                     onToggleExpanded = { outboundExpanded = !outboundExpanded },
                     onOpenFullscreen = {

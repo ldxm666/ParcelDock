@@ -44,7 +44,7 @@ data class TaobaoAuth(
     }
 }
 
-/** Reads the WebView cookie jar for taobao.com hosts. Only names are ever shown/logged. */
+/** Reads a WebView cookie jar for taobao.com hosts. Only names are ever shown/logged. */
 object CainiaoCookies {
 
     private val SESSION_KEYS = listOf("cookie2", "unb", "_l_g_", "sgcookie", "_tb_token_", "_m_h5_tk", "tracknick", "_nk_")
@@ -57,8 +57,11 @@ object CainiaoCookies {
         "https://login.m.taobao.com/",
     )
 
-    fun collect(): Map<String, String> {
-        val manager = CookieManager.getInstance()
+    /**
+     * [manager] is the CookieManager of the Cainiao WebView profile; it defaults to the shared
+     * jar so existing callers keep their signature.
+     */
+    fun collect(manager: CookieManager = CookieManager.getInstance()): Map<String, String> {
         val out = LinkedHashMap<String, String>()
         for (url in URLS) {
             val raw = try {

@@ -71,7 +71,7 @@ object LiveActivityManager {
         val notifEnabled = nm?.areNotificationsEnabled() == true
         val hasPostPerm = LiveNotificationSupport.hasPostPermission(ctx)
         val supportsA16 = sdk >= Build.VERSION_CODES.BAKLAVA
-        val canPromote = if (supportsA16 && nm != null) {
+        val canPromote = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.BAKLAVA && nm != null) {
             runCatching { nm.canPostPromotedNotifications() }.getOrDefault(false)
         } else {
             false

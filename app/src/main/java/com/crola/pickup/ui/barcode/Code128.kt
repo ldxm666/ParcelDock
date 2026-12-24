@@ -28,6 +28,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
@@ -58,8 +59,11 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
@@ -68,6 +72,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import com.crola.pickup.capture.FloatingCaptureController
+import com.crola.pickup.model.CainiaoStationCode
 import com.crola.pickup.ui.OutboundChannel
 import com.crola.pickup.ui.OutboundCodeInfo
 import com.crola.pickup.ui.components.ActionButton
@@ -80,9 +86,11 @@ import com.crola.pickup.ui.theme.Tokens
 import com.crola.pickup.ui.theme.Type
 
 /**
- * Code 128 (subset B) encoder — no third-party barcode dependency.
+ * ISO/IEC 15417 Code 128 Auto encoder (optimal Subset B + Subset C via dynamic programming) —
+ * matches official Cainiao/ZXing Code 128 density so numeric runs inside 20-char `CS8...` and
+ * 29-char `dd...` station barcodes pack 2 digits per symbol (30–48% wider, crisper bars).
  *
- * Table: the 103 data symbols + 3 start symbols (6 runs of 1..4 modules, total 11 modules)
+ * Table: 103 data/control symbols + 3 start symbols (6 runs of 1..4 modules, total 11 modules)
  * and the 4-bar stop pattern (13 modules). Bar/space runs alternate, starting with a bar.
  */
 object Code128B {
@@ -108,34 +116,109 @@ object Code128B {
         "2331112", // 106 Stop (4 bars / 3 spaces)
     )
 
+    const val CODE_C = 99
+    const val CODE_B = 100
     const val START_B = 104
+    const val START_C = 105
     const val STOP = 106
     const val QUIET_MODULES = 10
 
+    private const val INF = 1_000_000
     private val EMPTY = IntArray(0)
 
-    /** Subset B covers printable ASCII 0x20..0x7E; anything else is dropped rather than guessed. */
+    /** Printable ASCII 0x20..0x7E; anything else is dropped rather than guessed. */
     fun sanitize(text: String): String = text.filter { it.code in 0x20..0x7E }
 
     /**
-     * Module stream: 1 = bar, 0 = space. Start B, data bytes, weighted mod-103 checksum, stop.
-     * Quiet zone is not included — the painter adds it.
+     * Computes the minimum-length Code 128 (Subsets B + C) symbol stream:
+     * `[Start B|C, ...data/switch symbols, weighted mod-103 checksum, Stop]`.
+     */
+    internal fun encodeSymbols(clean: String): IntArray {
+        val n = clean.length
+        if (n == 0) return EMPTY
+
+        // dp[state][i] = min symbol count (incl. Start) to encode clean[0..i-1] ending in state
+        // state 0 = Subset B, state 1 = Subset C
+        val dpB = IntArray(n + 1) { INF }
+        val dpC = IntArray(n + 1) { INF }
+        val prevB = IntArray(n + 1) { -1 } // encoded as (prevIndex shl 1) or prevState
+        val prevC = IntArray(n + 1) { -1 }
+
+        dpB[0] = 1 // Start B
+        dpC[0] = 1 // Start C
+
+        for (i in 0 until n) {
+            val costB = dpB[i]
+            val costC = dpC[i]
+
+            // Step 1 char in Subset B
+            if (costB + 1 < dpB[i + 1]) {
+                dpB[i + 1] = costB + 1
+                prevB[i + 1] = (i shl 1) or 0
+            }
+            if (costC + 2 < dpB[i + 1]) {
+                dpB[i + 1] = costC + 2
+                prevB[i + 1] = (i shl 1) or 1
+            }
+
+            // Step 2 digits in Subset C
+            if (i + 1 < n && clean[i] in '0'..'9' && clean[i + 1] in '0'..'9') {
+                if (costC + 1 < dpC[i + 2]) {
+                    dpC[i + 2] = costC + 1
+                    prevC[i + 2] = (i shl 1) or 1
+                }
+                if (costB + 2 < dpC[i + 2]) {
+                    dpC[i + 2] = costB + 2
+                    prevC[i + 2] = (i shl 1) or 0
+                }
+            }
+        }
+
+        // Backtrack minimum-cost path (prefer Subset B on exact tie for simple short strings)
+        var state = if (dpC[n] < dpB[n]) 1 else 0
+        var idx = n
+        val rev = ArrayList<Int>(n + 4)
+        while (idx > 0) {
+            val packed = if (state == 0) prevB[idx] else prevC[idx]
+            val pIdx = packed ushr 1
+            val pState = packed and 1
+            if (state == 0) {
+                rev.add(clean[pIdx].code - 0x20)
+                if (pState == 1) rev.add(CODE_B)
+            } else {
+                val pair = (clean[pIdx] - '0') * 10 + (clean[pIdx + 1] - '0')
+                rev.add(pair)
+                if (pState == 0) rev.add(CODE_C)
+            }
+            idx = pIdx
+            state = pState
+        }
+        rev.add(if (state == 0) START_B else START_C)
+        rev.reverse()
+
+        val dataCount = rev.size
+        val values = IntArray(dataCount + 2)
+        var checksum = rev[0]
+        values[0] = rev[0]
+        for (k in 1 until dataCount) {
+            val v = rev[k]
+            values[k] = v
+            checksum += v * k
+        }
+        values[dataCount] = checksum % 103
+        values[dataCount + 1] = STOP
+        return values
+    }
+
+    /**
+     * Module stream: 1 = bar, 0 = space (optimal ISO/IEC 15417 Code 128 Auto B+C).
+     * Quiet zone is not included — the painter adds exact pixel-snapped quiet zones.
      */
     fun modules(text: String): IntArray {
         val clean = sanitize(text)
         if (clean.isEmpty()) return EMPTY
 
-        val values = IntArray(clean.length + 3)
-        values[0] = START_B
-        var checksum = START_B
-        for ((index, ch) in clean.withIndex()) {
-            val value = ch.code - 0x20
-            values[index + 1] = value
-            checksum += value * (index + 1)
-        }
-        values[clean.length + 1] = checksum % 103
-        values[clean.length + 2] = STOP
-
+        val values = encodeSymbols(clean)
         var total = 0
         for (value in values) {
             val pattern = WIDTHS[value]
@@ -156,6 +239,36 @@ object Code128B {
         }
         return out
     }
+
+    /** Integer-aligned pixel layout so optical/laser station scanners see razor-sharp bar ratios. */
+    internal data class PixelLayout(
+        val modulePx: Float,
+        val startXPx: Float,
+        val integerSnapped: Boolean,
+    )
+
+    internal fun computePixelLayout(
+        canvasWidthPx: Float,
+        moduleCount: Int,
+        quietModules: Int = QUIET_MODULES,
+    ): PixelLayout {
+        if (moduleCount <= 0 || canvasWidthPx <= 0f) return PixelLayout(0f, 0f, false)
+        val totalWithQuiet = moduleCount + quietModules * 2
+        val intModule = kotlin.math.floor(canvasWidthPx / totalWithQuiet).toInt()
+        if (intModule >= 1) {
+            val barcodePx = moduleCount * intModule
+            val startX = kotlin.math.floor((canvasWidthPx - barcodePx) / 2f)
+            return PixelLayout(intModule.toFloat(), startX, true)
+        }
+        // Very narrow container fallback: relax quiet zone to >= 4 modules before fractional scaling.
+        val minQuietTotal = moduleCount + 8
+        if (canvasWidthPx >= minQuietTotal) {
+            val startX = kotlin.math.floor((canvasWidthPx - moduleCount) / 2f)
+            return PixelLayout(1f, startX, true)
+        }
+        val module = canvasWidthPx / minQuietTotal
+        return PixelLayout(module, 4f * module, false)
+    }
 }
 
 private val OutboundCardShape = RoundedCornerShape(16.dp)
@@ -169,8 +282,9 @@ private val PlateInkSoft = Color(0xFF66706B)
 private val PlatePillBg = Color(0xFFF0F2EE)
 
 /**
- * Draws the Code 128 modules as black bars. Always pure black on the caller's white plate —
- * the scanner never sees a theme colour. Caller must size it (width drives module size).
+ * Draws pixel-aligned ISO/IEC 15417 Code 128 bars (pure `#000000` on pure `#FFFFFF` with
+ * >= 10-module quiet zones on both sides). Snapping module width & X offsets to exact integer
+ * physical pixels eliminates Skia subpixel anti-aliasing blur that breaks station scanners.
  */
 @Composable
 fun Code128Barcode(
@@ -181,9 +295,12 @@ fun Code128Barcode(
     val modules = remember(text) { Code128B.modules(text) }
     Canvas(modifier) {
         if (modules.isEmpty()) return@Canvas
-        val totalModules = modules.size + Code128B.QUIET_MODULES * 2
-        val module = size.width / totalModules
-        var x = Code128B.QUIET_MODULES * module
+        // Guarantee pure white background + quiet zones regardless of parent surface tint.
+        drawRect(color = Color.White, topLeft = Offset.Zero, size = size)
+        val layout = Code128B.computePixelLayout(size.width, modules.size)
+        val module = layout.modulePx
+        if (module <= 0f) return@Canvas
+        var x = layout.startXPx
         var i = 0
         while (i < modules.size) {
             val bit = modules[i]
@@ -278,6 +395,7 @@ fun GlobalOutboundCard(
         animationSpec = tween(Motion.quick),
         label = "outboundChevron",
     )
+    val context = LocalContext.current
 
     Column(
         modifier = modifier
@@ -394,7 +512,7 @@ fun GlobalOutboundCard(
                 ) {
                     Code128Barcode(
                         text = info.code,
-                        modifier = Modifier.fillMaxWidth().height(56.dp),
+                        modifier = Modifier.fillMaxWidth().height(68.dp),
                     )
                     Spacer(Modifier.height(7.dp))
                     Row(
@@ -441,7 +559,7 @@ fun GlobalOutboundCard(
                             text = if (refreshing) {
                                 "正在获取${channel.label}码…"
                             } else if (channel == OutboundChannel.CAINIAO) {
-                                "未获取菜鸟出库码"
+                                info.sourceLabel
                             } else {
                                 "未获取拼多多出库码"
                             },
@@ -451,7 +569,7 @@ fun GlobalOutboundCard(
                         )
                         Text(
                             text = if (channel == OutboundChannel.CAINIAO) {
-                                "已登录菜鸟/淘宝可自动同步，与拼多多出库码独立"
+                                "登录淘宝可同步，也可去菜鸟首页亮码"
                             } else {
                                 "已登录拼多多可自动同步，与菜鸟出库码独立"
                             },
@@ -472,6 +590,23 @@ fun GlobalOutboundCard(
                 }
             }
         }
+        if (channel == OutboundChannel.CAINIAO && expanded) {
+            StationShortcut { openCainiaoStation(context) }
+        }
+    }
+}
+
+@Composable
+internal fun StationShortcut(onClick: () -> Unit) {
+    val context = LocalContext.current
+    Row(
+        modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text("菜鸟 App 当次条码", style = Type.caption, color = PlateInkSoft, modifier = Modifier.weight(1f))
+        MiniPillAction("识别原码", dark = true) { FloatingCaptureController.requestStation(context) }
+        Spacer(Modifier.width(6.dp))
+        MiniPillAction("打开菜鸟", dark = false, onClick = onClick)
     }
 }
 
@@ -521,6 +656,7 @@ private fun OutboundMiniIcon(
         modifier = Modifier
             .size(28.dp)
             .clip(MiniBtnShape)
+            .semantics { this.contentDescription = contentDescription }
             .clickable(onClick = onClick),
         contentAlignment = Alignment.Center,
     ) {
@@ -566,6 +702,7 @@ private fun SpinningMiniRefresh(tint: Color) {
 @Composable
 fun FullscreenBarcodeDialog(
     info: OutboundCodeInfo,
+    showShortcuts: Boolean = true,
     onDismiss: () -> Unit,
 ) {
     val c = Tokens.colors
@@ -596,10 +733,67 @@ fun FullscreenBarcodeDialog(
         }
     }
 
+    var landscape by remember { mutableStateOf(false) }
+
     Dialog(
         onDismissRequest = onDismiss,
         properties = DialogProperties(usePlatformDefaultWidth = false),
     ) {
+        if (landscape) {
+            // 90-degree rotated full-height landscape barcode mode (mirrors Cainiao's
+            // IdentityCodeLargeShowPop) so wide bars scan instantaneously on any kiosk camera.
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color.White)
+                    .clickable { landscape = false },
+                contentAlignment = Alignment.Center,
+            ) {
+                Column(
+                    modifier = Modifier
+                        .layout { measurable, constraints ->
+                            val placeable = measurable.measure(
+                                constraints.copy(
+                                    minWidth = 0,
+                                    minHeight = 0,
+                                    maxWidth = constraints.maxHeight,
+                                    maxHeight = constraints.maxWidth,
+                                ),
+                            )
+                            layout(placeable.height, placeable.width) {
+                                placeable.placeWithLayer(
+                                    x = (placeable.height - placeable.width) / 2,
+                                    y = (placeable.width - placeable.height) / 2,
+                                ) {
+                                    rotationZ = 90f
+                                }
+                            }
+                        }
+                        .padding(horizontal = 36.dp, vertical = 20.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.Center,
+                ) {
+                    Text(
+                        text = "${info.channel.label} · ${info.sourceLabel} · 点击退出横屏",
+                        style = Type.caption,
+                        color = PlateInkSoft,
+                    )
+                    Spacer(Modifier.height(14.dp))
+                    Code128Barcode(
+                        text = info.code,
+                        modifier = Modifier.fillMaxWidth().height(168.dp),
+                    )
+                    Spacer(Modifier.height(14.dp))
+                    Text(
+                        text = info.code,
+                        style = Type.mono.copy(fontSize = 18.sp, fontWeight = FontWeight.SemiBold, letterSpacing = 1.8.sp),
+                        color = PlateInk,
+                        textAlign = TextAlign.Center,
+                    )
+                }
+            }
+            return@Dialog
+        }
         Box(
             modifier = Modifier
                 .fillMaxWidth()
@@ -637,16 +831,19 @@ fun FullscreenBarcodeDialog(
                             .padding(horizontal = 8.dp, vertical = 3.dp),
                     )
                     Spacer(Modifier.weight(1f))
-                    Text(
-                        text = "已提亮",
-                        style = Type.caption,
-                        color = c.accent,
+                    MiniPillAction(
+                        label = "横屏放大",
+                        dark = false,
+                        onClick = { landscape = true },
                     )
                 }
-                Spacer(Modifier.height(22.dp))
+                Spacer(Modifier.height(20.dp))
                 Code128Barcode(
                     text = info.code,
-                    modifier = Modifier.fillMaxWidth().height(118.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(132.dp)
+                        .clickable { landscape = true },
                 )
                 Spacer(Modifier.height(14.dp))
                 Text(
@@ -657,7 +854,10 @@ fun FullscreenBarcodeDialog(
                 )
                 if (info.expireLabel.isNotEmpty()) {
                     Spacer(Modifier.height(4.dp))
-                    Text(info.expireLabel, style = Type.caption, color = PlateInkSoft)
+                    Text("${info.expireLabel} · 屏幕已提亮", style = Type.caption, color = PlateInkSoft)
+                }
+                if (showShortcuts && info.channel == OutboundChannel.CAINIAO) {
+                    StationShortcut { openCainiaoStation(context) }
                 }
                 Spacer(Modifier.height(20.dp))
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -698,11 +898,21 @@ fun EditOutboundCodeDialog(
     var text by remember(channel, currentValue) { mutableStateOf(currentValue) }
     val title = if (channel == OutboundChannel.CAINIAO) "设置菜鸟出库码" else "设置拼多多出库码"
     val hint = if (channel == OutboundChannel.CAINIAO) {
-        "用于菜鸟驿站通用扫码出库；留空后将自动使用同步到的菜鸟身份码。"
+        "请录入菜鸟当前的 20 位出库码。仅临时展示 2 分钟，留空恢复自动同步。"
     } else {
         "与菜鸟出库码独立使用；可粘贴拼多多出库码，或用悬浮识码自动抓取。"
     }
 
+    fun save() {
+        if (channel == OutboundChannel.CAINIAO && text.isNotBlank() && !CainiaoStationCode.acceptsManual(text.trim())) {
+            val message = if (text.trim().startsWith("CS20")) {
+                "旧版淘宝码已停用，请在菜鸟首页查看当前出库码"
+            } else {
+                "请输入 CS 开头的 20 位完整出库码"
+            }
+            Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
+        } else onSave(text.trim())
+    }
     Dialog(
         onDismissRequest = onDismiss,
         properties = DialogProperties(usePlatformDefaultWidth = false),
@@ -735,18 +945,18 @@ fun EditOutboundCodeDialog(
                 ) {
                     BasicTextField(
                         value = text,
-                        onValueChange = { raw -> text = raw.filter { it.code in 0x20..0x7E }.take(40) },
+                        onValueChange = { raw -> text = raw.take(64) },
                         singleLine = true,
                         textStyle = Type.mono.copy(fontSize = 14.sp, color = c.ink),
                         cursorBrush = SolidColor(c.accent),
                         keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
-                        keyboardActions = KeyboardActions(onDone = { onSave(text) }),
+                        keyboardActions = KeyboardActions(onDone = { save() }),
                         modifier = Modifier.weight(1f),
                         decorationBox = { inner ->
                             Box {
                                 if (text.isEmpty()) {
                                     Text(
-                                        text = if (channel == OutboundChannel.CAINIAO) "如 CS20... / CS80..." else "输入或粘贴条码号",
+                                        text = if (channel == OutboundChannel.CAINIAO) "输入或粘贴菜鸟当前出库码" else "输入或粘贴条码号",
                                         style = Type.mono.copy(fontSize = 14.sp),
                                         color = c.inkFaint,
                                     )
@@ -765,7 +975,7 @@ fun EditOutboundCodeDialog(
                             .clickable {
                                 val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                                 val clip = cm.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString().orEmpty()
-                                val clean = clip.trim().filter { it.code in 0x20..0x7E }.take(40)
+                                val clean = clip.trim().take(64)
                                 if (clean.isNotEmpty()) {
                                     text = clean
                                 } else {
@@ -788,7 +998,7 @@ fun EditOutboundCodeDialog(
                     ActionButton(
                         label = "保存",
                         primary = true,
-                        onClick = { onSave(text) },
+                        onClick = { save() },
                         modifier = Modifier.weight(1f),
                     )
                 }

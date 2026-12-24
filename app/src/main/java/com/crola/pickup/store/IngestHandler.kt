@@ -3,7 +3,11 @@ package com.crola.pickup.store
 import android.content.Context
 import android.os.Bundle
 import com.crola.pickup.model.Apps
+import com.crola.pickup.model.CainiaoStationCode
+import com.crola.pickup.core.ParcelFields
 import com.crola.pickup.model.Parcel
+import com.crola.pickup.standalone.cainiao.CainiaoOutbound
+import com.crola.pickup.standalone.cainiao.CainiaoTotpGenerator
 import org.json.JSONObject
 import java.util.concurrent.CopyOnWriteArraySet
 
@@ -109,12 +113,14 @@ object IngestHandler {
             val appMeta = root.optString("appMeta")
             val appHeaders = root.optString("appHeaders")
             val cainiaoIdentityJson = root.optString("cainiaoIdentityJson")
+            val cainiaoTotpSeedJson = root.optString("cainiaoTotpSeedJson")
             val pddIdentityJson = root.optString("pddIdentityJson")
             val hasDeviceEnv = etag.isNotEmpty() || lat.isNotEmpty() || cookie.isNotEmpty() ||
                 deviceId.isNotEmpty() || ua.isNotEmpty() || xPddInfo.isNotEmpty() || xAppUi.isNotEmpty() ||
                 headersJson.isNotEmpty() || accessToken.isNotEmpty() ||
                 appCookie.isNotEmpty() || appMeta.isNotEmpty() || appHeaders.isNotEmpty() ||
-                cainiaoIdentityJson.isNotEmpty() || pddIdentityJson.isNotEmpty()
+                cainiaoIdentityJson.isNotEmpty() || cainiaoTotpSeedJson.isNotEmpty() ||
+                pddIdentityJson.isNotEmpty()
             var identityUpdated = false
             var credUpdated = false
             if (app == Apps.PDD && hasDeviceEnv) {
@@ -129,21 +135,23 @@ object IngestHandler {
                 if (accessToken.isNotEmpty()) {
                     val prevTok = db.getConfig("pdd_access_token")
                     db.setConfig("pdd_access_token", accessToken)
-                    // If user never logged into PDD manually inside ParcelDock, capturing a live
-                    // AccessToken from Hook is enough to trigger standalone API sync too.
-                    if (prevTok != accessToken) {
-                        val existingPdd = db.accounts().firstOrNull {
-                            it.app == Apps.PDD && !it.uid.startsWith("phone:") && it.uid != "unknown"
-                        }
-                        if (existingPdd != null) {
-                            val prevCred = db.credentials(Apps.PDD).firstOrNull { it.uid == existingPdd.uid }
-                            if (prevCred == null || prevCred.token != accessToken) {
-                                db.upsertCredential(Apps.PDD, existingPdd.uid, accessToken, "pdd_access_token", System.currentTimeMillis())
-                                credUpdated = true
-                            }
-                        } else if (db.credentials(Apps.PDD).isEmpty()) {
+                    // Hook-first: whenever the real PDD App supplies a live AccessToken, ALWAYS
+                    // keep the account credential upgraded to kind="pdd_access_token" (replacing
+                    // stale/kicked H5 tokens even if config previously saw the same App token).
+                    val existingPdd = db.accounts().firstOrNull {
+                        it.app == Apps.PDD && !it.uid.startsWith("phone:") && it.uid != "unknown"
+                    }
+                    if (existingPdd != null) {
+                        val prevCred = db.credentials(Apps.PDD).firstOrNull { it.uid == existingPdd.uid }
+                        val needsUpgrade = prevCred == null ||
+                            prevCred.token != accessToken ||
+                            prevCred.kind != "pdd_access_token"
+                        if (needsUpgrade) {
+                            db.upsertCredential(Apps.PDD, existingPdd.uid, accessToken, "pdd_access_token", System.currentTimeMillis())
                             credUpdated = true
                         }
+                    } else if (prevTok != accessToken || db.credentials(Apps.PDD).isEmpty()) {
+                        credUpdated = true
                     }
                 }
                 if (pddIdentityJson.isNotEmpty()) {
@@ -157,6 +165,9 @@ object IngestHandler {
                 if (cainiaoIdentityJson.isNotEmpty()) {
                     identityUpdated = savePassiveCainiaoIdentity(db, cainiaoIdentityJson)
                 }
+                if (cainiaoTotpSeedJson.isNotEmpty()) {
+                    identityUpdated = savePassiveCainiaoTotpSeed(db, cainiaoTotpSeedJson) || identityUpdated
+                }
             }
             var uid = root.optString("uid")
             // Normalize the standalone-login prefix so hook captures and standalone
@@ -169,7 +180,7 @@ object IngestHandler {
             // exists. If no real account exists yet but real Hook parcels arrived, store them under
             // a temporary "hook_default" bucket that auto-merges once the real UID is seen.
             if (uid.startsWith("phone:") || uid == "unknown") {
-                val existingReal = db.accounts().firstOrNull {
+                val existingReal = db.accounts().singleOrNull {
                     it.app == app && !it.uid.startsWith("phone:") && it.uid != "unknown" && it.uid != HOOK_FALLBACK_UID
                 }
                 if (existingReal != null) {
@@ -202,7 +213,7 @@ object IngestHandler {
                 // Merge the legacy "cn:<uid>" row written by early standalone builds.
                 db.mergeAccount(app, "cn:$uid", uid)
             }
-            if (uid != HOOK_FALLBACK_UID) {
+            if (uid != HOOK_FALLBACK_UID && db.accounts().none { it.app == app && it.uid != uid && it.uid != HOOK_FALLBACK_UID }) {
                 // Merge any early Hook parcels captured before the real UID was observed.
                 db.mergeAccount(app, HOOK_FALLBACK_UID, uid)
             }
@@ -224,18 +235,18 @@ object IngestHandler {
                 }
                 db.upsertCredential(app, uid, token, root.optString("tokenKind"), now)
             }
-            val hasSavedCred = db.credentials(app).any { it.token.isNotEmpty() }
+            val hasSavedCred = db.credentials(app).any { it.uid == uid && it.token.isNotEmpty() }
             val parcels = ArrayList<Parcel>()
             if (arr != null) {
                 for (i in 0 until arr.length()) {
                     val o = arr.optJSONObject(i) ?: continue
                     val rawP = Parcel.fromJson(o)
-                    if (rawP.key.isEmpty()) continue
+                    if (rawP.key.isEmpty() || rawP.app != app) continue
                     val cleanP = sanitizeIncomingHookParcel(rawP, uid, incomingLabel, hasSavedCred, now) ?: continue
                     parcels.add(cleanP)
                 }
             }
-            val n = db.upsertParcels(parcels)
+            val n = db.upsertParcels(ParcelFields.combine(parcels))
             Bundle().apply {
                 putBoolean("ok", true)
                 putInt("parcels", n)
@@ -248,57 +259,36 @@ object IngestHandler {
         }
     }
 
-    /** Persists passively captured Cainiao identity code / offline TOTP seed without UI/standalone deps. */
-    private fun savePassiveCainiaoIdentity(db: PickupDb, raw: String): Boolean {
-        return try {
-            val o = JSONObject(raw)
-            var changed = false
-            val now = System.currentTimeMillis()
-            val code = o.optString("identityCode", "").trim()
-            if (code.startsWith("CS", ignoreCase = true) && code.length in 14..26) {
-                db.setConfig("cainiao_identity_code", code)
-                val expRaw = o.optString("expireTime", "").trim()
-                val expNum = expRaw.toLongOrNull() ?: o.optLong("expireTime", 0L)
-                val expAt = when {
-                    expNum > 1_000_000_000_000L -> expNum
-                    expNum > 1_000_000_000L -> expNum * 1000L
-                    expNum > 0L -> now + expNum.coerceAtLeast(60L) * 1000L
-                    else -> now + 25L * 60L * 1000L
-                }
-                db.setConfig("cainiao_identity_expire", expRaw.ifEmpty { expAt.toString() })
-                db.setConfig("cainiao_identity_expire_at", expAt.toString())
-                db.setConfig("cainiao_identity_source", "hook_passive")
-                changed = true
-            }
-            val secret = o.optString("finalKeyStr", "").trim()
-            val userIndex = o.optString("userIndex", "").trim().toLongOrNull() ?: o.optLong("userIndex", 0L)
-            if (secret.isNotEmpty() && userIndex > 0L) {
-                val periodSec = o.optLong("periodSec", 600L).let { if (it > 0L) it else 600L }
-                val digits = o.optInt("digits", 6).let { if (it in 4..8) it else 6 }
-                val codeType = o.optString("codeType", "B").trim().uppercase().take(1).ifEmpty { "B" }
-                val expRaw = o.optString("expireTime", "").trim().toLongOrNull() ?: o.optLong("expireTime", 0L)
-                val expAt = when {
-                    expRaw > 1_000_000_000_000L -> expRaw
-                    expRaw > 1_000_000_000L -> expRaw * 1000L
-                    expRaw > 0L -> now + expRaw * 1000L
-                    else -> now + 7L * 24L * 3600L * 1000L
-                }
-                val seedJson = JSONObject().apply {
-                    put("userIndex", userIndex)
-                    put("secret", secret)
-                    put("periodSec", periodSec)
-                    put("digits", digits)
-                    put("codeType", codeType)
-                    put("expireAtMs", expAt)
-                }.toString()
-                db.setConfig("cainiao_totp_seed", seedJson)
-                changed = true
-            }
-            changed
-        } catch (_: Throwable) {
-            false
-        }
-    }
+    /** Accept the displayed station code only. No locally generated fallback. */
+    private fun savePassiveCainiaoIdentity(db: PickupDb, raw: String): Boolean = runCatching {
+        val data = JSONObject(raw)
+        val code = data.optString("identityCode", "").trim()
+        // Account the Cainiao app was logged into when the code was shown (Login.getUserId):
+        // the same bare Taobao uid the built-in login stores from the `unb` cookie. An empty
+        // uid means the capture could not be attributed; it stays unbound and is never served
+        // for a selected account.
+        val uid = data.optString("uid", "").trim().removePrefix("cn:")
+        val until = CainiaoStationCode.expiration(data.opt("expireTime"), System.currentTimeMillis())
+        db.saveCainiaoCode(code, until, CainiaoStationCode.SOURCE_APP, uid)
+    }.getOrDefault(false)
+
+    /**
+     * Stores the offline TOTP seed the Cainiao App used to mint its own identity code, bound to
+     * the account it was captured for. The seed never leaves the device: it is only read back by
+     * [CainiaoOutbound] to generate the code locally, with no Cainiao App process and no network.
+     * An unbound seed is dropped — a code minted from another account's seed is worthless at the
+     * station and would mix accounts inside ParcelDock.
+     */
+    private fun savePassiveCainiaoTotpSeed(db: PickupDb, raw: String): Boolean = runCatching {
+        val data = JSONObject(raw)
+        val uid = data.optString("uid", "").trim().removePrefix("cn:")
+        if (uid.isEmpty()) return false
+        val seed = CainiaoTotpGenerator.OfflineSeed.fromJson(data.optString("seed", "")) ?: return false
+        if (!seed.isStationUsable()) return false
+        db.setConfig(CainiaoOutbound.CONFIG_TOTP_SEED, seed.toJson())
+        db.setConfig(CainiaoOutbound.CONFIG_TOTP_SEED_UID, uid)
+        true
+    }.getOrDefault(false)
 
     /** Persists passively captured PDD outbound identity barcode from Hook traffic. */
     private fun savePassivePddIdentity(db: PickupDb, raw: String): Boolean {
@@ -330,7 +320,12 @@ object IngestHandler {
         hasSavedCred: Boolean,
         now: Long,
     ): Parcel? {
+        val tracking = ParcelFields.tracking(p.trackingNo)
+        val pickup = ParcelFields.pickup(p.pickupCode).takeUnless { it.equals(tracking, true) }.orEmpty()
+        if (tracking.isEmpty() && pickup.isEmpty()) return null
         val raw = p.raw
+        if (raw.contains("\"smsCode\"", true) || raw.contains("\"loginCode\"", true) ||
+            raw.contains("\"captcha\"", true)) return null
         // 1. Drop Cainiao search-input echo objects.
         if (raw.contains("\"inputText\"") && p.pickupCode.isEmpty() && p.stationName.isEmpty()) {
             return null
@@ -353,10 +348,9 @@ object IngestHandler {
             }
             else -> rawSt
         }
-        val pickedLike = cleanStatus.contains("已取") || cleanStatus.contains("已签收") ||
-            cleanStatus.equals("SIGN", true) || cleanStatus.equals("SIGNED", true) ||
+        val pickedLike = ParcelFields.collected(cleanStatus) || cleanStatus.isBlank() && (
             raw.contains("\"statusTag\":\"已取件\"") || raw.contains("\"statusTag\":\"已签收\"") ||
-            raw.contains("\"logisticStatus\":\"SIGN\"", true)
+                raw.contains("\"logisticStatus\":\"SIGN\"", true))
         // PDD CabinetInfo.Result status=3 means picked-up at station.
         val pddCabinetPicked = p.app == Apps.PDD && raw.contains("\"pickupCodeTip\"") &&
             Regex("\"status\"\\s*:\\s*3(?:\\D|$)").containsMatchIn(raw)
@@ -371,17 +365,19 @@ object IngestHandler {
                 p.stationName.isNotEmpty() ||
                 p.carrier.isNotEmpty() ||
                 cleanStatus.isNotEmpty()
-            if (effectivePicked && p.trackingNo.isEmpty()) return null
-            if (p.pickupCode.isEmpty() && (p.trackingNo.isEmpty() || !hasLogisticsSignal)) return null
-        } else if (hasSavedCred && p.app == Apps.CAINIAO) {
-            // For Cainiao: standalone H5 API fetches the full list; Hook supplements live unpicked
-            // pickup codes that H5 masks behind needSms, plus real station parcels.
-            if (effectivePicked || (p.pickupCode.isEmpty() && p.stationName.isEmpty())) return null
+            if (effectivePicked && tracking.isEmpty()) return null
+            if (pickup.isEmpty() && (tracking.isEmpty() || !hasLogisticsSignal)) return null
+        } else if (p.app == Apps.CAINIAO) {
+            // A saved login does not imply that the last sync included every waybill.
+            if (effectivePicked && tracking.isEmpty()) return null
+            if (pickup.isEmpty() && p.stationName.isBlank() && p.carrier.isBlank() && cleanStatus.isBlank()) return null
+            if (hasSavedCred && pickup.isEmpty() && p.stationName.isBlank() &&
+                p.carrier.isBlank() && cleanStatus.contains("搜索")) return null
         }
 
         // 5. Retention gate: exclude picked > 3 days and non-ready > 30 days.
         val realTs = ParcelTime.eventTimeMs(raw, p.key, fallbackTs = p.updatedAt)
-        val isReady = !effectivePicked && p.pickupCode.isNotEmpty()
+        val isReady = !effectivePicked && pickup.isNotEmpty()
         if (effectivePicked && ParcelTime.isOlderThan(realTs, ParcelTime.PICKED_RETENTION_MS, now)) return null
         if (!isReady && ParcelTime.isOlderThan(realTs, ParcelTime.MAX_AGE_MS, now)) return null
 
@@ -397,6 +393,8 @@ object IngestHandler {
         }
         return p.copy(
             accountUid = canonicalUid,
+            trackingNo = tracking,
+            pickupCode = pickup,
             accountLabel = cleanLabel,
             stationName = cleanStation,
             carrier = cleanCarrier,

@@ -3,6 +3,7 @@ package com.crola.pickup.standalone.jd
 import com.crola.pickup.core.JsonScan
 import com.crola.pickup.core.PhoneTail
 import com.crola.pickup.model.Apps
+import com.crola.pickup.core.ParcelFields
 import com.crola.pickup.model.Parcel
 import com.crola.pickup.store.ParcelTime
 import org.json.JSONArray
@@ -50,8 +51,6 @@ object JdParcelParser {
         "mobile", "phone", "tel",
     )
     private val PICKUP_TEXT_RE = Regex("(?:取件码|提货码|自提码)[：:\\s为]*([0-9A-Za-z][0-9A-Za-z\\-]{1,15})")
-    private val TRACKING_RE = Regex("^[A-Za-z0-9\\-]{8,32}$")
-    private val PICKUP_RE = Regex("^[0-9A-Za-z][0-9A-Za-z\\-*#]{1,18}$")
 
     fun parseJson(rawText: String, uid: String, label: String, now: Long = System.currentTimeMillis()): List<Parcel> {
         val trimmed = rawText.trim()
@@ -145,8 +144,8 @@ object JdParcelParser {
     }
 
     private fun extractFromObject(obj: JSONObject, uid: String, label: String, now: Long): Parcel? {
-        val tracking = firstStr(obj, WAYBILL_KEYS).let { if (TRACKING_RE.matches(it)) it else "" }
-        var pickup = cleanPickup(firstStr(obj, PICKUP_KEYS))
+        var tracking = ParcelFields.trackingFrom(obj, WAYBILL_KEYS)
+        var pickup = ParcelFields.pickupFrom(obj, PICKUP_KEYS)
         var station = firstStr(obj, STATION_KEYS).take(80)
         val addr = firstStr(obj, ADDR_KEYS).take(120)
         var status = firstStr(obj, STATUS_KEYS).take(40)
@@ -165,7 +164,8 @@ object JdParcelParser {
             obj.optJSONObject("extendProps"),
         )
         for (wlObj in nestedBlocks) {
-            if (pickup.isEmpty()) pickup = cleanPickup(firstStr(wlObj, PICKUP_KEYS))
+            if (tracking.isEmpty()) tracking = ParcelFields.trackingFrom(wlObj, WAYBILL_KEYS)
+            if (pickup.isEmpty()) pickup = ParcelFields.pickupFrom(wlObj, PICKUP_KEYS)
             if (station.isEmpty()) station = firstStr(wlObj, STATION_KEYS).take(80)
             if (status.isEmpty()) status = firstStr(wlObj, STATUS_KEYS).take(40)
             if (carrier.isEmpty()) carrier = firstStr(wlObj, CARRIER_KEYS).take(40)
@@ -178,7 +178,7 @@ object JdParcelParser {
             if (traceTime <= 0L) traceTime = firstTimeMs(wlObj)
             val subExt = wlObj.optJSONObject("extendProps")
             if (subExt != null) {
-                if (pickup.isEmpty()) pickup = cleanPickup(firstStr(subExt, PICKUP_KEYS))
+                if (pickup.isEmpty()) pickup = ParcelFields.pickupFrom(subExt, PICKUP_KEYS)
                 if (remarkText.isEmpty()) remarkText = subExt.optString("waitSelfMessage").trim()
             }
         }
@@ -220,6 +220,10 @@ object JdParcelParser {
         }
 
         // Must have either a valid pickupCode OR a real trackingNo with logistics context.
+        if (pickup.equals(tracking, true)) pickup = ""
+        if (tracking.isEmpty() && station.isEmpty() && carrier.isEmpty() &&
+            (obj.has("verifyCode") || obj.has("verify_code") || obj.has("authCode") || obj.has("auth_code"))
+        ) return null
         if (pickup.isEmpty() && tracking.isEmpty()) return null
         if (carrier.isEmpty()) carrier = inferCarrier(tracking)
         if (pickup.isEmpty() && station.isEmpty() && status.isEmpty() && carrier.isEmpty()) return null
@@ -263,9 +267,7 @@ object JdParcelParser {
         now: Long,
     ): Parcel? {
         if (pickupCode.isEmpty() && trackingNo.isEmpty()) return null
-        val isPicked = status.contains("已签收") || status.contains("已取") ||
-            status.contains("妥投") || status.contains("已完成") ||
-            status.equals("SIGN", true) || status.equals("SIGNED", true)
+        val isPicked = ParcelFields.collected(status) || status.contains("妥投") || status.contains("已完成")
         val normalizedStatus = if (status.contains("妥投") || status.contains("已完成")) "已签收" else status
         val isReady = !isPicked && pickupCode.isNotEmpty()
         if (isPicked && ParcelTime.isOlderThan(eventTs, ParcelTime.PICKED_RETENTION_MS, now)) return null
@@ -320,14 +322,7 @@ object JdParcelParser {
         }
     }
 
-    private fun cleanPickup(raw: String): String {
-        var t = raw.trim()
-        if (t.isEmpty() || t.equals("null", true)) return ""
-        t = t.removePrefix("取件码").removePrefix("提货码").removePrefix("自提码").trim(' ', ':', '：')
-        if (t.length !in 2..18) return ""
-        if (t.length > 10 && t.all { it.isDigit() }) return ""
-        return if (PICKUP_RE.matches(t) && t.any { it.isDigit() }) t else ""
-    }
+    private fun cleanPickup(raw: String): String = ParcelFields.pickup(raw)
 
     private fun firstStr(o: JSONObject, keys: List<String>): String {
         for (k in keys) {
