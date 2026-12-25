@@ -33,6 +33,13 @@ object IngestHandler {
     @Volatile
     var onCredentialCaptured: ((Context, String) -> Unit)? = null
 
+    /**
+     * Optional hook invoked when active order-list rows arrive without full pickup details,
+     * allowing the module app to immediately fetch full logistics/cabinet pickup codes.
+     */
+    @Volatile
+    var onSyncRequested: ((Context, String) -> Unit)? = null
+
     /** UI / service observers notified whenever local parcel or outbound-code state changes. */
     private val dataListeners = CopyOnWriteArraySet<() -> Unit>()
 
@@ -75,6 +82,10 @@ object IngestHandler {
         if (res.getBoolean("credUpdated", false) && credApp.isNotEmpty()) {
             runCatching { onCredentialCaptured?.invoke(ctx.applicationContext, credApp) }
         }
+        val syncApp = res.getString("syncApp").orEmpty()
+        if (res.getBoolean("syncRequested", false) && syncApp.isNotEmpty()) {
+            runCatching { onSyncRequested?.invoke(ctx.applicationContext, syncApp) }
+        }
     }
 
     fun handle(ctx: Context, payload: String?): Bundle {
@@ -86,6 +97,10 @@ object IngestHandler {
         val credApp = res.getString("credApp").orEmpty()
         if (res.getBoolean("credUpdated", false) && credApp.isNotEmpty()) {
             runCatching { onCredentialCaptured?.invoke(ctx.applicationContext, credApp) }
+        }
+        val syncApp = res.getString("syncApp").orEmpty()
+        if (res.getBoolean("syncRequested", false) && syncApp.isNotEmpty()) {
+            runCatching { onSyncRequested?.invoke(ctx.applicationContext, syncApp) }
         }
         return res
     }
@@ -128,10 +143,14 @@ object IngestHandler {
                 if (lat.isNotEmpty()) db.setConfig("pdd_lat", lat)
                 if (cookie.isNotEmpty()) db.setConfig("pdd_cookie", cookie)
                 if (deviceId.isNotEmpty()) db.setConfig("pdd_device_id", deviceId)
-                if (ua.isNotEmpty()) db.setConfig("pdd_ua", ua)
+                if (ua.isNotEmpty() && !ua.equals("android/okhttp", ignoreCase = true)) {
+                    db.setConfig("pdd_ua", ua)
+                }
                 if (xPddInfo.isNotEmpty()) db.setConfig("pdd_x_pdd_info", xPddInfo)
                 if (xAppUi.isNotEmpty()) db.setConfig("pdd_x_app_ui", xAppUi)
-                if (headersJson.isNotEmpty()) db.setConfig("pdd_headers", headersJson)
+                if (headersJson.isNotEmpty() && !headersJson.contains("\"p-proc\":\"titan\"", ignoreCase = true)) {
+                    db.setConfig("pdd_headers", headersJson)
+                }
                 if (accessToken.isNotEmpty()) {
                     val prevTok = db.getConfig("pdd_access_token")
                     db.setConfig("pdd_access_token", accessToken)
@@ -247,12 +266,20 @@ object IngestHandler {
                 }
             }
             val n = db.upsertParcels(ParcelFields.combine(parcels))
+            val needsEnrich = app == Apps.PDD && parcels.any {
+                it.pickupCode.isEmpty() && !ParcelFields.collected(it.status) &&
+                    (it.raw.contains("\"express_hint\"") || it.raw.contains("\"ertracking_number\""))
+            }
             Bundle().apply {
                 putBoolean("ok", true)
                 putInt("parcels", n)
                 putBoolean("identityUpdated", identityUpdated)
                 putBoolean("credUpdated", credUpdated)
                 if (credUpdated) putString("credApp", app)
+                if (needsEnrich) {
+                    putBoolean("syncRequested", true)
+                    putString("syncApp", app)
+                }
             }
         } catch (t: Throwable) {
             Bundle().apply { putBoolean("ok", false); putString("error", t.toString()) }
@@ -330,10 +357,21 @@ object IngestHandler {
         if (raw.contains("\"inputText\"") && p.pickupCode.isEmpty() && p.stationName.isEmpty()) {
             return null
         }
-        // 2. Drop bare PDD e-commerce order-list rows that carry no pickup/station/trace data.
+        // 2. Drop bare historical PDD e-commerce order-list rows that carry no pickup/station/trace/active-hint data.
         val isOrderRow = raw.contains("\"order_goods\"") || raw.contains("\"order_amount\"") ||
             raw.contains("\"combined_order_status\"") || raw.contains("\"pay_status\"")
-        if (isOrderRow && p.pickupCode.isEmpty() && p.stationName.isEmpty() && !raw.contains("\"traces\"")) {
+        val hintStatusActive = ParcelFields.awaitingPickup(p.status) ||
+            p.status in setOf("待取件", "派送中", "运输中", "已发货")
+        val completedOrderFlag = !hintStatusActive && (
+            Regex("\"combined_order_status\"\\s*:\\s*4(?:\\D|$)").containsMatchIn(raw) ||
+                Regex("\"status\"\\s*:\\s*4(?:\\D|$)").containsMatchIn(raw) ||
+                Regex("\"shipping_status\"\\s*:\\s*2(?:\\D|$)").containsMatchIn(raw)
+            )
+        val hasActiveOrderHint = !completedOrderFlag &&
+            (raw.contains("\"express_hint\"") || raw.contains("\"ertracking_number\""))
+        if (isOrderRow && p.pickupCode.isEmpty() && p.stationName.isEmpty() &&
+            !raw.contains("\"traces\"") && !hasActiveOrderHint
+        ) {
             return null
         }
         // 3. Normalize numeric status codes.

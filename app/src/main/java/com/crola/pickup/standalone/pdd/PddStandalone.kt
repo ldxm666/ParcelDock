@@ -2,6 +2,7 @@ package com.crola.pickup.standalone.pdd
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.content.Intent
 import android.graphics.Bitmap
 import android.provider.Settings
 import android.util.Log
@@ -17,6 +18,7 @@ import androidx.webkit.UserAgentMetadata
 import androidx.webkit.WebSettingsCompat
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
+import com.crola.pickup.core.JsonScan
 import com.crola.pickup.core.ParcelFields
 import com.crola.pickup.hook.DeviceProfile
 import com.crola.pickup.model.Parcel
@@ -26,6 +28,7 @@ import com.crola.pickup.store.IngestHandler
 import com.crola.pickup.store.ParcelTime
 import com.crola.pickup.store.PickupDb
 import com.xunmeng.pinduoduo.secure.SecureNative
+import org.json.JSONArray
 import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
@@ -444,30 +447,46 @@ object PddStandalone {
         val extra: Map<String, String> = emptyMap(),
     )
 
-    private fun loadAppHeaderEnv(ctx: Context): AppHeaderEnv = runCatching {
-        val db = PickupDb.get(ctx)
+    private val EXCLUDED_EXTRA_HEADERS = setOf(
+        "cookie", "accesstoken", "etag", "lat", "anti-token", "x-p-t", "x-p1",
+        "user-agent", "x-pdd-info", "x-app-ui", "content-type", "referer", "host",
+        "accept-encoding", "content-length", "p-proc", "p-proc-time", "x-b3-ptracer", "x-yak-llt",
+    )
+
+    internal fun isUsableAppUa(ua: String): Boolean {
+        val t = ua.trim()
+        if (t.isEmpty() || t.equals("android/okhttp", ignoreCase = true)) return false
+        return t.contains("Pinduoduo", true) || t.contains("phh_android", true) || t.contains("Mozilla", true)
+    }
+
+    internal fun sanitizeExtraHeaders(rawJson: String): Map<String, String> {
         val extraMap = LinkedHashMap<String, String>()
-        val rawExtra = db.getConfig("pdd_headers").trim()
-        if (rawExtra.startsWith("{")) {
-            val o = JSONObject(rawExtra)
+        val trimmed = rawJson.trim()
+        if (!trimmed.startsWith("{")) return extraMap
+        runCatching {
+            val o = JSONObject(trimmed)
             val keys = o.keys()
             while (keys.hasNext()) {
                 val k = keys.next()
                 val low = k.lowercase(Locale.ROOT)
-                if (low in setOf("cookie", "accesstoken", "etag", "lat", "anti-token", "x-p-t", "x-p1", "user-agent", "x-pdd-info", "x-app-ui")) {
-                    continue
-                }
+                if (low in EXCLUDED_EXTRA_HEADERS) continue
                 val v = o.optString(k).trim()
                 if (v.isNotEmpty() && v.all { it.code in 0x20..0x7E }) extraMap[k] = v
             }
         }
+        return extraMap
+    }
+
+    private fun loadAppHeaderEnv(ctx: Context): AppHeaderEnv = runCatching {
+        val db = PickupDb.get(ctx)
+        val rawUa = db.getConfig("pdd_ua").trim()
         AppHeaderEnv(
-            ua = db.getConfig("pdd_ua").trim(),
+            ua = if (isUsableAppUa(rawUa)) rawUa else "",
             xPddInfo = db.getConfig("pdd_x_pdd_info").trim(),
             xAppUi = db.getConfig("pdd_x_app_ui").trim(),
             lat = db.getConfig("pdd_lat").trim(),
             cookie = db.getConfig("pdd_cookie").trim(),
-            extra = extraMap,
+            extra = sanitizeExtraHeaders(db.getConfig("pdd_headers")),
         )
     }.getOrDefault(AppHeaderEnv())
 
@@ -507,6 +526,7 @@ object PddStandalone {
         uid: String = "",
         preferH5Proxy: Boolean = false,
         appEnv: AppHeaderEnv = AppHeaderEnv(),
+        ctx: Context? = null,
     ): Resp {
         if (preferH5Proxy) {
             val h5Resp = rawRequest(
@@ -522,7 +542,7 @@ object PddStandalone {
                 return h5Resp
             }
         }
-        val appResp = rawRequest(
+        var appResp = rawRequest(
             method = method,
             fullUrl = API + path,
             token = token,
@@ -532,6 +552,54 @@ object PddStandalone {
             h5Cookie = "",
             appEnv = appEnv,
         )
+        fun isCleanOk(r: Resp): Boolean =
+            r.code in 200..299 && r.json != null && r.json.optInt("error_code", 0) == 0
+
+        // If captured App headers (e.g. stale/polluted headers) caused rejection, retry once with clean minimal App headers.
+        if (!isCleanOk(appResp) && appEnv != AppHeaderEnv()) {
+            Log.i(
+                "PddStandalone",
+                "retrying ${path.substringBefore('?')} with minimal headers (prev http=${appResp.code} err=${appResp.json?.optInt("error_code", 0)})",
+            )
+            val cleanResp = rawRequest(
+                method = method,
+                fullUrl = API + path,
+                token = token,
+                etag = etag,
+                antiToken = antiToken,
+                body = body,
+                h5Cookie = "",
+                appEnv = AppHeaderEnv(),
+            )
+            if (isCleanOk(cleanResp) || appResp.code !in 200..299) {
+                appResp = cleanResp
+            }
+        }
+        // If a POST still hit risk/signature rejection, retry once with full PddSigner (x-p1 + x-p-t).
+        val errCode = appResp.json?.optInt("error_code", 0) ?: 0
+        if (!isCleanOk(appResp) && method == "POST" && body != null && ctx != null &&
+            (appResp.code == 403 || appResp.code == 424 || errCode in setOf(40001, 54001, 54011))
+        ) {
+            val signed = runCatching {
+                PddSigner.sign(ctx, path, body.toString().toByteArray(Charsets.UTF_8), etag)
+            }.getOrNull()
+            if (signed != null && signed.xp1.isNotEmpty()) {
+                val signedEnv = appEnv.copy(
+                    extra = appEnv.extra + mapOf("x-p1" to signed.xp1, "x-p-t" to signed.xpt),
+                )
+                val signedResp = rawRequest(
+                    method = method,
+                    fullUrl = API + path,
+                    token = token,
+                    etag = etag,
+                    antiToken = signed.antiToken.ifEmpty { antiToken },
+                    body = body,
+                    h5Cookie = "",
+                    appEnv = signedEnv,
+                )
+                if (isCleanOk(signedResp)) appResp = signedResp
+            }
+        }
         val appAuthFailed = appResp.code == 424 || appResp.json?.optInt("error_code", 0) == 40001
         if (!preferH5Proxy && appAuthFailed) {
             val h5Resp = rawRequest(
@@ -631,43 +699,350 @@ object PddStandalone {
         }
     }
 
-    private data class OrdersResult(val orders: List<JSONObject>?, val error: String, val denied: Boolean = false)
+    internal data class OrderEntry(
+        val json: JSONObject,
+        val fromUnreceived: Boolean = false,
+    )
+
+    internal data class ExtractedOrders(
+        val orders: List<OrderEntry>,
+        val legoParcels: List<Parcel>,
+    )
+
+    internal data class OrderShippingMeta(
+        val shippingId: String,
+        val trackingNo: String,
+        val expressHintMsg: String,
+        val hintCarrier: String,
+        val hintStatus: String,
+        val hintPickupCode: String,
+    )
+
+    private val URL_SHIPPING_ID_RE = Regex("""(?:shipping_id|ershipping_id)=([0-9]{1,20})""", RegexOption.IGNORE_CASE)
+    private val URL_TRACKING_RE = Regex("""(?:tracking_number|ertracking_number|trackingNo|mail_no|waybill_no)=([A-Za-z0-9\-]{6,40})""", RegexOption.IGNORE_CASE)
+
+    private fun cleanShippingId(raw: String?): String {
+        val s = raw.orEmpty().trim()
+        return if (s.isEmpty() || s == "0" || s.equals("null", true)) "" else s
+    }
+
+    private fun queryShippingId(url: String): String {
+        if (url.isBlank()) return ""
+        val m = URL_SHIPPING_ID_RE.find(url) ?: return ""
+        return cleanShippingId(m.groupValues[1])
+    }
+
+    private fun queryTrackingNo(url: String): String {
+        if (url.isBlank()) return ""
+        val m = URL_TRACKING_RE.find(url) ?: return ""
+        return ParcelFields.tracking(m.groupValues[1])
+    }
 
     /**
-     * 列出账号的全部订单。已验证 type="all" 能返回全部订单（含未发货/已发货）。
-     * 不要用 type="refresh"（会返回空 orders）。
+     * Extracts shipping_id, tracking_number and express_hint logistics metadata from all 4 real
+     * PDD `OrderItem` locations (top-level, `extra_info.order_hint`, `express_hint`, `order_buttons`).
      */
-    private fun fetchOrders(
+    internal fun extractOrderShippingMeta(o: JSONObject): OrderShippingMeta {
+        val extraInfo = o.optJSONObject("extra_info")
+        val orderHint = extraInfo?.optJSONObject("order_hint")
+        val expressHint = o.optJSONObject("express_hint")
+        val hintExtra = expressHint?.optJSONObject("extra_map")
+        val hintExtend = expressHint?.optJSONObject("extend_map")
+        val hintUrl = expressHint?.optString("url").orEmpty()
+        val hintMsg = expressHint?.optString("message").orEmpty().trim()
+            .takeIf { it.isNotEmpty() && !it.equals("null", true) }.orEmpty()
+
+        var sid = cleanShippingId(o.optString("shipping_id"))
+            .ifEmpty { cleanShippingId(orderHint?.optString("ershipping_id")) }
+            .ifEmpty { cleanShippingId(orderHint?.optString("shipping_id")) }
+            .ifEmpty { cleanShippingId(extraInfo?.optString("ershipping_id")) }
+            .ifEmpty { cleanShippingId(expressHint?.optString("shipping_id")) }
+            .ifEmpty { cleanShippingId(hintExtra?.optString("shipping_id")) }
+            .ifEmpty { cleanShippingId(hintExtra?.optString("ershipping_id")) }
+            .ifEmpty { cleanShippingId(hintExtend?.optString("shipping_id")) }
+            .ifEmpty { queryShippingId(hintUrl) }
+
+        var tn = ParcelFields.trackingFrom(o)
+            .ifEmpty { ParcelFields.trackingFrom(orderHint) }
+            .ifEmpty { ParcelFields.trackingFrom(extraInfo) }
+            .ifEmpty { ParcelFields.trackingFrom(expressHint) }
+            .ifEmpty { ParcelFields.trackingFrom(hintExtra) }
+            .ifEmpty { ParcelFields.trackingFrom(hintExtend) }
+            .ifEmpty { queryTrackingNo(hintUrl) }
+
+        if (sid.isEmpty() || tn.isEmpty()) {
+            val buttons = o.optJSONArray("order_buttons")
+            if (buttons != null) {
+                for (i in 0 until minOf(12, buttons.length())) {
+                    val btn = buttons.optJSONObject(i) ?: continue
+                    val tv = btn.opt("type_value")
+                    when (tv) {
+                        is JSONObject -> {
+                            if (sid.isEmpty()) {
+                                sid = cleanShippingId(tv.optString("shipping_id"))
+                                    .ifEmpty { cleanShippingId(tv.optString("ershipping_id")) }
+                            }
+                            if (tn.isEmpty()) tn = ParcelFields.trackingFrom(tv)
+                            for (k in listOf("url", "param", "path")) {
+                                val u = tv.optString(k)
+                                if (sid.isEmpty()) sid = queryShippingId(u)
+                                if (tn.isEmpty()) tn = queryTrackingNo(u)
+                            }
+                        }
+                        is String -> {
+                            if (sid.isEmpty()) sid = queryShippingId(tv)
+                            if (tn.isEmpty()) tn = queryTrackingNo(tv)
+                        }
+                    }
+                    if (sid.isNotEmpty() && tn.isNotEmpty()) break
+                }
+            }
+        }
+        return OrderShippingMeta(
+            shippingId = sid,
+            trackingNo = tn,
+            expressHintMsg = hintMsg,
+            hintCarrier = if (hintMsg.isNotEmpty()) JsonScan.extractCarrierFromHint(hintMsg) else "",
+            hintStatus = if (hintMsg.isNotEmpty()) JsonScan.extractStatusFromHint(hintMsg) else "",
+            hintPickupCode = if (hintMsg.isNotEmpty()) ParcelFields.extractPickupFromText(hintMsg) else "",
+        )
+    }
+
+    /**
+     * Collects orders from top-level `orders`, `result.orders`, `express_tab.tab_list[].orders`,
+     * and nested split sub-orders `o.orders`, plus any Lego pickup-code cards in `express_tab.tab_list[].items`.
+     */
+    internal fun extractOrdersFromResponse(root: JSONObject, fromUnreceived: Boolean = false): ExtractedOrders {
+        val bySn = LinkedHashMap<String, OrderEntry>()
+        val noSn = ArrayList<OrderEntry>()
+        val legoParcels = ArrayList<Parcel>()
+
+        fun orderScore(o: JSONObject): Int {
+            var s = 0
+            if (o.optJSONObject("express_hint") != null) s += 4
+            if (o.optJSONObject("extra_info")?.optJSONObject("order_hint") != null) s += 3
+            if (ParcelFields.trackingFrom(o).isNotEmpty()) s += 2
+            if (cleanShippingId(o.optString("shipping_id")).isNotEmpty()) s += 2
+            return s
+        }
+
+        fun addOrder(o: JSONObject, unreceived: Boolean) {
+            val sn = o.optString("order_sn").trim()
+            val entry = OrderEntry(o, unreceived)
+            if (sn.isEmpty()) {
+                noSn.add(entry)
+            } else {
+                val prev = bySn[sn]
+                if (prev == null) {
+                    bySn[sn] = entry
+                } else {
+                    val bestJson = if (orderScore(o) > orderScore(prev.json)) o else prev.json
+                    bySn[sn] = OrderEntry(bestJson, prev.fromUnreceived || unreceived)
+                }
+            }
+            // Also flatten nested split sub-orders (`OrderItem.p` inside `orders`).
+            val subOrders = o.optJSONArray("orders")
+            if (subOrders != null) {
+                for (si in 0 until subOrders.length()) {
+                    val sub = subOrders.optJSONObject(si) ?: continue
+                    val subSn = sub.optString("order_sn").trim()
+                    if (subSn.isEmpty() || subSn == sn) continue
+                    val merged = JSONObject(sub.toString())
+                    for (inherit in listOf("express_hint", "extra_info", "shipping_status", "order_time", "shipping_time", "receive_time", "order_status_prompt")) {
+                        if (!merged.has(inherit) && o.has(inherit)) merged.put(inherit, o.opt(inherit))
+                    }
+                    addOrder(merged, unreceived)
+                }
+            }
+        }
+
+        fun addArray(arr: JSONArray?, unreceived: Boolean) {
+            if (arr == null) return
+            for (i in 0 until arr.length()) {
+                arr.optJSONObject(i)?.let { addOrder(it, unreceived) }
+            }
+        }
+
+        addArray(root.optJSONArray("orders"), fromUnreceived)
+        addArray(root.optJSONObject("result")?.optJSONArray("orders"), fromUnreceived)
+        val tabList = root.optJSONObject("express_tab")?.optJSONArray("tab_list")
+            ?: root.optJSONObject("result")?.optJSONObject("express_tab")?.optJSONArray("tab_list")
+        if (tabList != null) {
+            for (ti in 0 until tabList.length()) {
+                val tab = tabList.optJSONObject(ti) ?: continue
+                addArray(tab.optJSONArray("orders"), unreceived = true)
+                val items = tab.opt("items")
+                if (items is JSONArray || items is JSONObject) {
+                    runCatching {
+                        legoParcels += JsonScan.scan(APP, items.toString()).parcels
+                    }
+                }
+            }
+        }
+        return ExtractedOrders(
+            orders = bySn.values.toList() + noSn,
+            legoParcels = ParcelFields.combine(legoParcels),
+        )
+    }
+
+    private data class OrdersResult(
+        val orders: List<OrderEntry>?,
+        val legoParcels: List<Parcel> = emptyList(),
+        val error: String = "",
+        val denied: Boolean = false,
+    )
+
+    private fun fetchOrdersTab(
+        ctx: Context?,
+        tabType: String,
         session: Session,
         etag: String,
         antiToken: String,
-        appEnv: AppHeaderEnv = AppHeaderEnv(),
+        appEnv: AppHeaderEnv,
     ): OrdersResult {
         val body = JSONObject().apply {
-            put("type", "all")
+            put("size", "20")
+            put("offset", "0")
+            put("type", tabType)
             put("key_word", "")
+            put("page_from", 0)
+            put("front_env", 3)
             put("pay_extend_map", JSONObject())
             put("lego_cached_template", JSONObject())
             put("enabled_dark_mode", "2")
         }
         val preferH5 = session.source.startsWith("h5", ignoreCase = true)
-        val resp = request("POST", "/api/aristotle/order_list_v4", session.accessToken, etag, antiToken, body, session.uid, preferH5, appEnv)
+        val resp = request(
+            method = "POST",
+            path = "/api/aristotle/order_list_v4?type=$tabType",
+            token = session.accessToken,
+            etag = etag,
+            antiToken = antiToken,
+            body = body,
+            uid = session.uid,
+            preferH5Proxy = preferH5,
+            appEnv = appEnv,
+            ctx = ctx,
+        )
         val root = resp.json
-        if (resp.code == 401 || resp.code == 403 || resp.code == 429) {
+        val errCode = root?.optInt("error_code", 0) ?: 0
+        if (resp.code == 401 || resp.code == 403 || resp.code == 424 || resp.code == 429 || errCode == 40001) {
+            Log.w("PddStandalone", "order_list tab=$tabType denied http=${resp.code} errCode=$errCode")
             val message = if (resp.code == 429) "请求过于频繁，请稍后再试" else "请在拼多多 App 中确认登录状态"
-            return OrdersResult(null, message, denied = true)
+            return OrdersResult(null, error = message, denied = true)
         }
         if (resp.code !in 200..399 || root == null) {
-            return OrdersResult(null, "订单列表暂不可用（HTTP ${resp.code}）")
+            Log.w("PddStandalone", "order_list tab=$tabType failed http=${resp.code} errCode=$errCode")
+            return OrdersResult(null, error = "订单列表暂不可用（HTTP ${resp.code}）")
         }
-        val arr = root.optJSONArray("orders")
-            ?: root.optJSONObject("result")?.optJSONArray("orders")
-            ?: return OrdersResult(null, "未返回订单列表，请在拼多多 App 中确认登录状态")
-        val out = ArrayList<JSONObject>(arr.length())
-        for (i in 0 until arr.length()) {
-            arr.optJSONObject(i)?.let { out.add(it) }
+        val hasOrdersContainer = root.has("orders") ||
+            root.optJSONObject("result")?.has("orders") == true ||
+            root.optJSONObject("express_tab")?.has("tab_list") == true
+        if (!hasOrdersContainer) {
+            Log.w("PddStandalone", "order_list tab=$tabType missing orders key http=${resp.code} errCode=$errCode")
+            return OrdersResult(null, error = "未返回订单列表，请在拼多多 App 中确认登录状态")
         }
-        return OrdersResult(out, "")
+        val extracted = extractOrdersFromResponse(root, fromUnreceived = tabType == "unreceived")
+        Log.i(
+            "PddStandalone",
+            "order_list tab=$tabType http=${resp.code} errCode=$errCode orders=${extracted.orders.size} lego=${extracted.legoParcels.size}",
+        )
+        return OrdersResult(extracted.orders, extracted.legoParcels, "")
+    }
+
+    /**
+     * 优先拉取「待收货」(type="unreceived") 并补拉「全部」(type="all")，按 order_sn 去重合并。
+     * 待收货订单排在前面，确保近期所有在途/待取件包裹（含先用后付）都被优先同步。
+     */
+    private fun fetchOrders(
+        ctx: Context?,
+        session: Session,
+        etag: String,
+        antiToken: String,
+        appEnv: AppHeaderEnv = AppHeaderEnv(),
+    ): OrdersResult {
+        val unreceived = fetchOrdersTab(ctx, "unreceived", session, etag, antiToken, appEnv)
+        val all = fetchOrdersTab(ctx, "all", session, etag, antiToken, appEnv)
+        if (unreceived.orders == null && all.orders == null) {
+            return if (unreceived.denied || all.denied) {
+                OrdersResult(null, error = unreceived.error.ifEmpty { all.error }, denied = true)
+            } else {
+                OrdersResult(null, error = unreceived.error.ifEmpty { all.error })
+            }
+        }
+        val merged = LinkedHashMap<String, OrderEntry>()
+        val noSn = ArrayList<OrderEntry>()
+        fun addAll(list: List<OrderEntry>?) {
+            if (list == null) return
+            for (e in list) {
+                val sn = e.json.optString("order_sn").trim()
+                if (sn.isEmpty()) {
+                    noSn.add(e)
+                } else {
+                    val prev = merged[sn]
+                    if (prev == null) {
+                        merged[sn] = e
+                    } else if (!prev.fromUnreceived && e.fromUnreceived) {
+                        merged[sn] = e
+                    }
+                }
+            }
+        }
+        addAll(unreceived.orders)
+        addAll(all.orders)
+        val lego = ParcelFields.combine(unreceived.legoParcels + all.legoParcels)
+        return OrdersResult(merged.values.toList() + noSn, lego, "")
+    }
+
+    private fun looksUnshippedPrompt(prompt: String): Boolean =
+        prompt.contains("待付款") || prompt.contains("待成团") || prompt.contains("待分享") ||
+            prompt.contains("已取消") || prompt.contains("退款成功") || prompt.contains("交易关闭")
+
+    private fun looksShippedPrompt(prompt: String): Boolean =
+        prompt.contains("待收货") || prompt.contains("待取件") || prompt.contains("已发货") ||
+            prompt.contains("运输中") || prompt.contains("派送中") || prompt.contains("已签收")
+
+    private fun unwrapShippingObject(json: JSONObject?): JSONObject? {
+        if (json == null) return null
+        json.optJSONObject("shipping")?.let { return it }
+        json.optJSONObject("result")?.optJSONObject("shipping")?.let { return it }
+        if (json.has("tracking_number") || json.has("traces") || json.has("cabinet_info") || json.has("shipping_name")) {
+            return json
+        }
+        return null
+    }
+
+    private const val PDD_BROKER_ACTION = "io.github.ldxm666.parceldock.action.PDD_LOGIN_REQ"
+    private const val PDD_SYNC_RESULT_KEY = "pdd_sync_result"
+
+    /**
+     * Last-resort fallback when direct HTTP from ParcelDock is rejected: asks the live PDD main
+     * process (if running) to execute the sync with PDD's own installed SecureNative library.
+     */
+    private fun triggerInProcessSyncBroker(ctx: Context, timeoutMs: Long = 4_500L): Boolean {
+        return try {
+            val db = PickupDb.get(ctx)
+            val reqId = "sync_${System.currentTimeMillis()}"
+            val intent = Intent(PDD_BROKER_ACTION).apply {
+                setPackage(PKG)
+                putExtra("kind", "api_sync")
+                putExtra("id", reqId)
+            }
+            ctx.sendBroadcast(intent, "${ctx.packageName}.permission.MODULE_REQUEST")
+            val deadline = System.currentTimeMillis() + timeoutMs
+            while (System.currentTimeMillis() < deadline) {
+                val res = db.getConfig(PDD_SYNC_RESULT_KEY)
+                if (res.startsWith("$reqId|")) {
+                    val body = res.removePrefix("$reqId|")
+                    Log.i("PddStandalone", "in-process broker sync result: $body")
+                    return body.startsWith("ok")
+                }
+                Thread.sleep(250L)
+            }
+            false
+        } catch (_: Throwable) {
+            false
+        }
     }
 
     private fun effectiveEtag(ctx: Context): String {
@@ -677,60 +1052,112 @@ object PddStandalone {
 
     /**
      * 拉取单个账号的订单+物流，解析 verify_code / pick_code / cabinet_info / traces 取件码。
-     * 返回 AccountFetch 与解析出的 Parcel 列表；失败时 orders 为 null，error 带原因。
+     * 兼容 OrderItem 嵌套字段（extra_info.order_hint / express_hint / order_buttons）及
+     * `/order/{order_sn}/shipping` 兜底接口，无需用户手动点进物流详情页即可全自动获取。
      */
     private fun fetchAccount(ctx: Context, session: Session, label: String): Pair<AccountFetch, List<Parcel>> {
         val etag = effectiveEtag(ctx)
         val anti = makeAntiToken(ctx, etag)
         val appEnv = loadAppHeaderEnv(ctx)
         val preferH5 = session.source.startsWith("h5", ignoreCase = true)
-        val ordersRes = fetchOrders(session, etag, anti, appEnv)
-        if (ordersRes.denied) {
+        val ordersRes = fetchOrders(ctx, session, etag, anti, appEnv)
+        val db = PickupDb.get(ctx)
+        if (ordersRes.denied || ordersRes.orders == null) {
+            if (isHookAppKind(session.source) && triggerInProcessSyncBroker(ctx)) {
+                val dbParcels = db.parcels(session.uid).filter { it.app == APP }
+                return AccountFetch(
+                    uid = session.uid,
+                    label = label,
+                    orders = dbParcels.size,
+                    shipped = dbParcels.size,
+                    parcels = dbParcels.size,
+                    withCode = dbParcels.count { it.pickupCode.isNotEmpty() },
+                    error = "",
+                ) to emptyList()
+            }
             return AccountFetch(session.uid, label, 0, 0, 0, 0, ordersRes.error) to emptyList()
         }
         val orders = ordersRes.orders.orEmpty()
-
-        val db = PickupDb.get(ctx)
         val now = System.currentTimeMillis()
         val parcels = ArrayList<Parcel>()
+        for (lp in ordersRes.legoParcels) {
+            parcels.add(lp.copy(accountUid = session.uid, accountLabel = label))
+        }
         var shipped = 0
+        var usedOrderShipping = 0
         var trackFailed = 0
         var lastTrackError = ""
-        for (o in orders) {
-            val sid = o.optString("shipping_id")
-            val tn = ParcelFields.trackingFrom(o)
-            val sn = o.optString("order_sn")
-            if (sn.isEmpty() || tn.isEmpty() || sid.isEmpty() || sid == "0") continue
+        val maxDetailQueries = 25
 
-            val orderCompleted = o.optInt("status", -1) == 4 ||
-                o.optInt("combined_order_status", -1) == 4 ||
-                o.optInt("shipping_status", -1) == 2
+        for (entry in orders) {
+            if (shipped >= maxDetailQueries) break
+            val o = entry.json
+            val sn = o.optString("order_sn").trim()
+            if (sn.isEmpty()) continue
+            val meta = extractOrderShippingMeta(o)
+            val statusPrompt = o.optString("order_status_prompt").trim()
+            val shipStatusInt = o.optInt("shipping_status", 0)
+            val hasShippingSignal = entry.fromUnreceived ||
+                meta.trackingNo.isNotEmpty() ||
+                meta.shippingId.isNotEmpty() ||
+                meta.expressHintMsg.isNotEmpty() ||
+                shipStatusInt >= 1 ||
+                looksShippedPrompt(statusPrompt)
+            if (!hasShippingSignal) continue
+            if (!entry.fromUnreceived && meta.trackingNo.isEmpty() && meta.expressHintMsg.isEmpty() && looksUnshippedPrompt(statusPrompt)) {
+                continue
+            }
+
+            val hintActive = meta.hintStatus in setOf("待取件", "派送中", "运输中", "已发货")
+            val orderCompleted = !hintActive && (
+                o.optInt("status", -1) == 4 ||
+                    o.optInt("combined_order_status", -1) == 4 ||
+                    shipStatusInt == 2 ||
+                    meta.hintStatus == "已签收"
+                )
             val orderTsMs = maxOf(
                 o.optLong("receive_time", 0L).let { if (it > 1_000_000_000_000L) it else it * 1000L },
                 o.optLong("shipping_time", 0L).let { if (it > 1_000_000_000_000L) it else it * 1000L },
                 o.optLong("order_time", 0L).let { if (it > 1_000_000_000_000L) it else it * 1000L },
             )
-            // Skip orders older than 30 days (and completed orders >3 days or manually dismissed) before extra API calls.
-            if (orderTsMs > 0L && ParcelTime.isOlderThan(orderTsMs, ParcelTime.MAX_AGE_MS, now)) continue
+            // Skip orders older than 30 days (except active awaiting-pickup) and completed orders >3 days / dismissed.
+            if (meta.hintStatus != "待取件" && orderTsMs > 0L && ParcelTime.isOlderThan(orderTsMs, ParcelTime.MAX_AGE_MS, now)) continue
             if (orderCompleted && orderTsMs > 0L && ParcelTime.isOlderThan(orderTsMs, ParcelTime.PICKED_RETENTION_MS, now)) continue
-            if (orderCompleted && db.isDismissed("pdd:$sn", APP, tn)) continue
+            if (orderCompleted && db.isDismissed("pdd:$sn", APP, meta.trackingNo)) continue
 
             shipped++
-            val path = "/api/express/shipping/track?shipping_id=" + encode(sid) +
-                "&tracking_number=" + encode(tn) +
-                "&query_type=1&entry_source=18&order_sn=" + encode(sn) +
-                "&refer_scene=1"
-            val resp = request("GET", path, session.accessToken, etag, anti, null, session.uid, preferH5, appEnv)
-            val shipping = resp.json?.optJSONObject("shipping")
-            if (resp.code !in 200..399 || shipping == null) {
-                trackFailed++
-                lastTrackError = "物流详情暂不可用（HTTP ${resp.code}）"
-                continue
+            var shipping: JSONObject? = null
+            var lastCode = 0
+            if (meta.shippingId.isNotEmpty() && meta.trackingNo.isNotEmpty()) {
+                val path = "/api/express/shipping/track?shipping_id=" + encode(meta.shippingId) +
+                    "&tracking_number=" + encode(meta.trackingNo) +
+                    "&query_type=1&entry_source=18&order_sn=" + encode(sn) +
+                    "&refer_scene=1"
+                val resp = request("GET", path, session.accessToken, etag, anti, null, session.uid, preferH5, appEnv, ctx)
+                lastCode = resp.code
+                if (resp.code in 200..399) {
+                    shipping = unwrapShippingObject(resp.json)
+                }
             }
-            val tracesArr = shipping.optJSONArray("traces")
+            // Fallback to PDD's official order-sn-only logistics endpoint (`ya1.a.b`) whenever
+            // order_list_v4 omitted shipping_id/tracking_number or shipping/track returned empty.
+            if (shipping == null) {
+                usedOrderShipping++
+                val uidQuery = session.uid.takeIf { it.isNotEmpty() && it.all(Char::isDigit) }
+                    ?.let { "&pdduid=${encode(it)}" }.orEmpty()
+                val orderShipPath = "/order/${encode(sn)}/shipping?query_type=1$uidQuery"
+                val resp = request("GET", orderShipPath, session.accessToken, etag, anti, null, session.uid, preferH5, appEnv, ctx)
+                lastCode = resp.code
+                if (resp.code in 200..399) {
+                    shipping = unwrapShippingObject(resp.json)
+                }
+            }
+
+            var tn = ParcelFields.trackingFrom(shipping).ifEmpty { meta.trackingNo }
+            val tracesArr = shipping?.optJSONArray("traces")
             val latest = tracesArr?.optJSONObject(0)
             val rawStatus = latest?.optString("statusTag")?.takeIf { it.isNotEmpty() && it != "null" }
-                ?: shipping.optString("shipping_status")
+                ?: shipping?.optString("shipping_status").orEmpty()
             val latestInfo = latest?.optString("info").orEmpty()
             val latestTimeMs = ParcelTime.parseDateTime(latest?.optString("time"))
             val eventTs = when {
@@ -740,29 +1167,43 @@ object PddStandalone {
             }
             val status = when {
                 rawStatus.isNotEmpty() && !rawStatus.all { it.isDigit() } -> rawStatus
-                orderCompleted -> "已签收"
+                meta.hintStatus.isNotEmpty() && shipping == null -> meta.hintStatus
                 ParcelFields.collected(latestInfo) -> "已签收"
                 ParcelFields.awaitingPickup(latestInfo) -> "待取件"
+                meta.hintStatus.isNotEmpty() -> meta.hintStatus
+                orderCompleted -> "已签收"
                 latestInfo.contains("暂无物流") -> "已发货"
+                entry.fromUnreceived -> "运输中"
                 else -> ""
             }
             val isPicked = ParcelFields.collected(status)
             if (isPicked && ParcelTime.isOlderThan(eventTs, ParcelTime.PICKED_RETENTION_MS, now)) continue
             if (isPicked && db.isDismissed("pdd:$sn", APP, tn)) continue
 
-            val cabinet = shipping.optJSONObject("cabinet_info") ?: shipping.optJSONObject("cabinetInfo")
-            val signCodeInfo = shipping.optJSONObject("sign_code_info")
+            val cabinet = shipping?.optJSONObject("cabinet_info") ?: shipping?.optJSONObject("cabinetInfo")
+            val signCodeInfo = shipping?.optJSONObject("sign_code_info")
             var pick = ParcelFields.pickupFrom(shipping)
                 .ifEmpty { ParcelFields.pickupFrom(cabinet) }
                 .ifEmpty { ParcelFields.pickupFrom(cabinet, listOf("verify_code", "verifyCode", "code")) }
                 .ifEmpty { ParcelFields.pickupFrom(signCodeInfo, listOf("sign_code", "signCode")) }
                 .ifEmpty { extractPickupFromTraces(tracesArr) }
+                .ifEmpty { meta.hintPickupCode }
             var station = cabinet?.let { c ->
                 listOf("cabinet_name", "name", "station_name", "title", "company_name", "cabinet_address", "vn_cabinet_address")
                     .firstNotNullOfOrNull { k ->
                         c.optString(k).takeIf { it.isNotEmpty() && it != "null" }
                     }
             } ?: ""
+            if (station.isEmpty() && tracesArr != null) {
+                for (ti in 0 until minOf(3, tracesArr.length())) {
+                    val info = tracesArr.optJSONObject(ti)?.optString("info").orEmpty()
+                    val foundStn = ParcelFields.extractStationFromText(info)
+                    if (foundStn.isNotEmpty()) {
+                        station = foundStn
+                        break
+                    }
+                }
+            }
             // Only take station/cabinet address, never shipping.address (buyer's home delivery address).
             var address = cabinet?.let { c ->
                 listOf("cabinet_address", "vn_cabinet_address", "address")
@@ -772,9 +1213,8 @@ object PddStandalone {
             }.orEmpty()
             if (address == station) address = ""
             val shelf = cabinet?.optString("shelf").orEmpty()
-            var phone = shipping.optString("phone")
-            val raw = shipping.toString()
-            var scanCode = shipping.optJSONObject("scan_code_info")
+            var phone = shipping?.optString("phone").orEmpty()
+            var scanCode = shipping?.optJSONObject("scan_code_info")
                 ?.let { it.optString("scan_code_display").ifEmpty { it.optString("scan_code") } }
                 ?.takeIf { it.isNotEmpty() && it != "null" }
                 ?: ""
@@ -782,7 +1222,7 @@ object PddStandalone {
             // Enrich with /api/express/cabinet/{order_sn}: returns station name, real pickup code
             // and scanCodeInfo even when shipping/track leaves pick_code/cabinet_info null.
             if (pick.isEmpty() || station.isEmpty()) {
-                val cabResp = request("GET", "/api/express/cabinet/${encode(sn)}?enabled_dark_mode=2", session.accessToken, etag, anti, null, session.uid, preferH5, appEnv)
+                val cabResp = request("GET", "/api/express/cabinet/${encode(sn)}?enabled_dark_mode=2", session.accessToken, etag, anti, null, session.uid, preferH5, appEnv, ctx)
                 val cabRes = cabResp.json?.optJSONObject("result")
                 if (cabResp.code in 200..399 && cabRes != null) {
                     val cabCode = ParcelFields.pickupFrom(cabRes)
@@ -802,8 +1242,20 @@ object PddStandalone {
                         val cp = cabRes.optString("contactPhone")
                         if (cp.isNotEmpty()) phone = cp
                     }
+                    if (tn.isEmpty()) tn = ParcelFields.trackingFrom(cabRes)
                 }
             }
+
+            if (shipping == null && tn.isEmpty() && pick.isEmpty() && station.isEmpty()) {
+                trackFailed++
+                lastTrackError = "物流详情暂不可用（HTTP $lastCode）"
+                continue
+            }
+
+            val carrier = shipping?.optString("shipping_name").orEmpty()
+                .takeIf { it.isNotEmpty() && !it.equals("null", true) }
+                ?: meta.hintCarrier
+            val raw = (shipping ?: o).toString()
 
             parcels.add(
                 Parcel(
@@ -817,7 +1269,7 @@ object PddStandalone {
                     codeType = if (pick.isNotEmpty()) "pickup_code" else "",
                     stationName = station,
                     stationAddress = address,
-                    carrier = shipping.optString("shipping_name"),
+                    carrier = carrier,
                     trackingNo = tn,
                     phoneTail = com.crola.pickup.core.PhoneTail.tail(phone),
                     shelf = shelf,
@@ -828,12 +1280,18 @@ object PddStandalone {
             )
         }
         // Pull waiting-pickup & recent station packages across ALL bound phone numbers.
-        parcels += fetchTrackboxWaiting(session, label, etag, anti, appEnv)
-        parcels += fetchTrackboxStationPackages(db, session, label, etag, anti, now, appEnv)
+        parcels += fetchTrackboxWaiting(ctx, session, label, etag, anti, appEnv)
+        parcels += fetchTrackboxStationPackages(ctx, db, session, label, etag, anti, now, appEnv)
         val combined = ParcelFields.combine(parcels)
         val err = ordersRes.error.ifBlank {
-            if (trackFailed > 0) "$trackFailed 单未更新（$lastTrackError）" else ""
+            if (trackFailed > 0 && combined.isEmpty()) "$trackFailed 单未更新（$lastTrackError）" else ""
         }
+        Log.i(
+            "PddStandalone",
+            "fetchAccount uidTail=${session.uid.takeLast(4)} src=${session.source} orders=${orders.size} shipped=$shipped " +
+                "orderShipping=$usedOrderShipping parcels=${combined.size} withCode=${combined.count { it.pickupCode.isNotEmpty() }} " +
+                "trackFailed=$trackFailed antiLen=${anti.length} hasUa=${appEnv.ua.isNotEmpty()} err=$err",
+        )
         val res = AccountFetch(
             uid = session.uid,
             label = label,
@@ -848,7 +1306,7 @@ object PddStandalone {
 
     internal fun extractPickupFromTraces(traces: org.json.JSONArray?): String {
         if (traces == null) return ""
-        for (i in 0 until minOf(3, traces.length())) {
+        for (i in 0 until minOf(5, traces.length())) {
             val info = traces.optJSONObject(i)?.optString("info").orEmpty()
             val found = ParcelFields.extractPickupFromText(info)
             if (found.isNotEmpty()) return found
@@ -948,6 +1406,7 @@ object PddStandalone {
                 uid,
                 preferH5,
                 appEnv,
+                ctx,
             )
             val root = resp.json
             val ok = resp.code in 200..399 && root?.optBoolean("success", false) == true
@@ -984,6 +1443,7 @@ object PddStandalone {
 
     /** Pulls currently waiting-pickup packages from PDD's trackbox cabinet summary endpoint. */
     private fun fetchTrackboxWaiting(
+        ctx: Context?,
         session: Session,
         label: String,
         etag: String,
@@ -1002,6 +1462,7 @@ object PddStandalone {
                 session.uid,
                 session.source.startsWith("h5", ignoreCase = true),
                 appEnv,
+                ctx,
             )
             val combineList = resp.json?.optJSONObject("result")?.optJSONArray("combine_list") ?: return out
             val now = System.currentTimeMillis()
@@ -1058,6 +1519,7 @@ object PddStandalone {
      * delivered to Duoduo Stations under bound family/secondary numbers).
      */
     private fun fetchTrackboxStationPackages(
+        ctx: Context?,
         db: PickupDb,
         session: Session,
         label: String,
@@ -1078,6 +1540,7 @@ object PddStandalone {
                 session.uid,
                 session.source.startsWith("h5", ignoreCase = true),
                 appEnv,
+                ctx,
             )
             val result = resp.json?.optJSONObject("result") ?: return out
             // 1. Waiting-pickup packages across all known list array keys

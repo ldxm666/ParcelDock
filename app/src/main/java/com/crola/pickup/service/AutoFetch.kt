@@ -2,12 +2,15 @@ package com.crola.pickup.service
 
 import android.content.Context
 import android.util.Log
+import com.crola.pickup.core.ParcelFields
 import com.crola.pickup.live.LiveActivityManager
 import com.crola.pickup.model.Apps
 import com.crola.pickup.model.CainiaoStationCode
 import com.crola.pickup.standalone.cainiao.CainiaoCredential
 import com.crola.pickup.standalone.cainiao.CainiaoFetcher
+import com.crola.pickup.standalone.cainiao.CainiaoMtopBridge
 import com.crola.pickup.standalone.cainiao.CainiaoOutbound
+import com.crola.pickup.standalone.cainiao.MtopClient
 import com.crola.pickup.standalone.cainiao.TaobaoAuth
 import com.crola.pickup.standalone.douyin.DouyinCredential
 import com.crola.pickup.standalone.douyin.DouyinFetcher
@@ -35,7 +38,7 @@ import java.util.concurrent.atomic.AtomicBoolean
  */
 object AutoFetch {
     private const val TAG = "PickupAutoFetch"
-    private const val MIN_INTERVAL_MS = 60_000L
+    private const val MIN_INTERVAL_MS = 30_000L
     const val PERIOD_MS = 15 * 60_000L
 
     private val worker: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor { r ->
@@ -47,11 +50,14 @@ object AutoFetch {
     }
     private const val RESUME_DELAY_MS = 1500L
     private const val CRED_TRIGGER_MIN_MS = 15_000L
+    private const val SYNC_REQUEST_MIN_MS = 20_000L
     private val running = AtomicBoolean(false)
     @Volatile
     private var lastRun = 0L
     @Volatile
     private var lastCredTrigger = 0L
+    @Volatile
+    private var lastSyncRequest = 0L
 
     /** Triggered when Hook captures a fresh credential so parcels sync immediately without manual login. */
     fun onCredentialCaptured(ctx: Context) {
@@ -63,6 +69,33 @@ object AutoFetch {
             worker.schedule({ runAsync(app) }, 800L, TimeUnit.MILLISECONDS)
         } catch (_: Throwable) {
             runAsync(app)
+        }
+    }
+
+    /** Triggered when active order-list rows arrive via Hook so full logistics & pickup codes are fetched right away. */
+    fun onSyncRequested(ctx: Context) {
+        val now = System.currentTimeMillis()
+        if (now - lastSyncRequest < SYNC_REQUEST_MIN_MS) return
+        lastSyncRequest = now
+        val app = ctx.applicationContext
+        try {
+            worker.schedule({ runAsync(app) }, 1200L, TimeUnit.MILLISECONDS)
+        } catch (_: Throwable) {
+            runAsync(app)
+        }
+    }
+
+    /** Immediate user-initiated sync (e.g. Home pull-to-refresh); bypasses the background throttle. */
+    fun forceRefreshNow(ctx: Context): String {
+        lastRun = System.currentTimeMillis()
+        if (!running.compareAndSet(false, true)) return "already running"
+        return try {
+            runNow(ctx.applicationContext)
+        } catch (t: Throwable) {
+            Log.w(TAG, "force refresh failed: ${t.javaClass.simpleName}: ${t.message}")
+            "error"
+        } finally {
+            running.set(false)
         }
     }
 
@@ -130,6 +163,7 @@ object AutoFetch {
 
         // 菜鸟/淘宝: cookie snapshot per account -> MTOP.
         val cnCreds = db.credentials("cainiao").filter { shouldRefresh("cainiao", it.uid) }
+        var primaryCnAuth: TaobaoAuth? = null
         if (cnCreds.isNotEmpty()) {
             var written = 0
             var ok = 0
@@ -139,6 +173,7 @@ object AutoFetch {
                 val base = TaobaoAuth.from(cookies)
                 if (!base.hasLogin || base.uid != row.uid) continue
                 val auth = base.copy(label = base.label.ifEmpty { row.label })
+                if (primaryCnAuth == null) primaryCnAuth = auth
                 val out = try {
                     CainiaoFetcher.fetch(auth)
                 } catch (t: Throwable) {
@@ -205,6 +240,19 @@ object AutoFetch {
             summary.append(" douyin=").append(dyCreds.size).append("acct/").append(dyWritten).append("written")
         }
 
+        // Cross-platform Cainiao enrichment: check active tracking numbers without a pickup code
+        // via Cainiao's H5 waybill detail endpoints (catches PDD/JD/Douyin parcels that just arrived
+        // at a Cainiao Station or were already signed off), plus fast in-app station-package broker
+        // lookup when Cainiao App is running in background.
+        val cnAuth = primaryCnAuth
+        if (cnAuth != null) {
+            val enrichedCount = enrichActiveParcelsViaCainiao(ctx, db, cnAuth)
+            if (enrichedCount > 0) {
+                refreshed += enrichedCount
+                summary.append(" cnEnrich=").append(enrichedCount)
+            }
+        }
+
         if (refreshed > 0 || pruned > 0) {
             try {
                 IngestHandler.notifyDataChanged(ctx)
@@ -217,5 +265,96 @@ object AutoFetch {
         val msg = summary.append(" refreshed=").append(refreshed).append(" pruned=").append(pruned).toString()
         Log.i(TAG, msg)
         return msg
+    }
+
+    private val STATION_ID_RE = Regex(""""stationId"\s*:\s*"?([0-9A-Za-z_-]{2,24})"?""")
+    private val STATION_TYPE_RE = Regex(""""stationType"\s*:\s*"?([0-9A-Za-z_-]{1,12})"?""")
+
+    private fun enrichActiveParcelsViaCainiao(
+        ctx: Context,
+        db: PickupDb,
+        cnAuth: TaobaoAuth,
+    ): Int {
+        val all = db.parcels(null)
+        val candidates = ArrayList<com.crola.pickup.model.Parcel>()
+        val seenTn = HashSet<String>()
+        for (p in all) {
+            val tn = p.trackingNo.trim().uppercase()
+            if (tn.isEmpty() || p.pickupCode.isNotEmpty() || ParcelFields.collected(p.status)) continue
+            if (seenTn.add(tn)) candidates.add(p)
+            if (candidates.size >= 8) break
+        }
+        if (candidates.isEmpty()) return 0
+
+        // Discover the user's known Cainiao stationId/stationType from recent Cainiao raw records (if any).
+        var fallbackStationId = ""
+        var fallbackStationType = "1"
+        for (p in all) {
+            if (p.app != Apps.CAINIAO || p.raw.isEmpty()) continue
+            val sid = STATION_ID_RE.find(p.raw)?.groupValues?.get(1).orEmpty()
+            if (sid.isNotEmpty()) {
+                fallbackStationId = sid
+                fallbackStationType = STATION_TYPE_RE.find(p.raw)?.groupValues?.get(1).orEmpty().ifEmpty { "1" }
+                break
+            }
+        }
+
+        val client = MtopClient(cnAuth.cookieHeader)
+        val updates = ArrayList<com.crola.pickup.model.Parcel>()
+        var brokerTried = 0
+        for (p in candidates) {
+            val enriched = runCatching { CainiaoFetcher.enrichTracking(cnAuth, p.trackingNo, client) }.getOrNull()
+            var nextCode = enriched?.pickupCode.orEmpty().ifEmpty { p.pickupCode }
+            val nextStation = p.stationName.ifEmpty { enriched?.stationName.orEmpty() }
+            val nextCarrier = p.carrier.ifEmpty { enriched?.carrier.orEmpty() }
+            val nextStatus = when {
+                enriched != null && ParcelFields.collected(enriched.status) -> enriched.status
+                enriched != null && ParcelFields.awaitingPickup(enriched.status) -> enriched.status
+                p.status.isEmpty() && enriched != null -> enriched.status
+                else -> p.status
+            }
+            val nextTs = maxOf(p.updatedAt, enriched?.updatedAt ?: 0L)
+
+            // If arrived at a Cainiao Station and still missing pickupCode, opportunistically ask
+            // the in-app Cainiao MTOP broker (returns packageInfoDTO.pickupCode when Cainiao is alive).
+            val atCainiaoStation = nextCode.isEmpty() && !ParcelFields.collected(nextStatus) && (
+                nextStation.contains("菜鸟") || ParcelFields.awaitingPickup(nextStatus)
+                )
+            if (atCainiaoStation && brokerTried < 3) {
+                val sid = STATION_ID_RE.find(p.raw)?.groupValues?.get(1).orEmpty().ifEmpty { fallbackStationId }
+                val stype = STATION_TYPE_RE.find(p.raw)?.groupValues?.get(1).orEmpty().ifEmpty { fallbackStationType }
+                if (sid.isNotEmpty()) {
+                    brokerTried++
+                    val reply = runCatching {
+                        CainiaoMtopBridge.fetchStationPackage(ctx, sid, stype, p.trackingNo, timeoutMs = 2_000L)
+                    }.getOrNull()
+                    if (reply?.ok == true && reply.data != null) {
+                        val dto = reply.data.optJSONObject("packageInfoDTO") ?: reply.data
+                        val code = ParcelFields.pickupFrom(dto)
+                            .ifEmpty { ParcelFields.pickupFrom(dto, listOf("authCode")) }
+                        if (code.isNotEmpty()) nextCode = code
+                    }
+                }
+            }
+
+            if (nextCode != p.pickupCode || nextStation != p.stationName ||
+                nextCarrier != p.carrier || nextStatus != p.status
+            ) {
+                updates.add(
+                    p.copy(
+                        pickupCode = nextCode,
+                        codeType = if (nextCode.isNotEmpty()) "pickup_code" else p.codeType,
+                        stationName = nextStation,
+                        carrier = nextCarrier,
+                        status = nextStatus,
+                        updatedAt = nextTs,
+                    )
+                )
+            }
+        }
+        if (updates.isNotEmpty()) {
+            db.upsertParcels(updates)
+        }
+        return updates.size
     }
 }

@@ -39,6 +39,7 @@ object CainiaoHooks {
         done += hookMtopRequestData(module, cl)
         done += hookIdentityCodeService(module, cl)
         done += hookFastjson(module, cl)
+        done += hookPickUpAdapter(module, cl)
         done += hookAccount(module, cl)
         ensureBroker(module, cl)
         module.log(Log.INFO, TAG, "CainiaoHooks installed: $done")
@@ -447,6 +448,46 @@ object CainiaoHooks {
         } catch (t: Throwable) {
             module.log(Log.WARN, TAG, "MtopResponse hook skipped: $t")
         }
+        // MtopConvert.jsonToOutputDO reads getBytedata() directly without calling getDataJsonObject().
+        // Filter by parcel/pickup/homepage/identity API names so unrelated binary responses pay zero decode cost.
+        try {
+            val cls = Class.forName(MTOP_RESPONSE, false, cl)
+            val m = cls.getDeclaredMethod("getBytedata")
+            val lastHash = java.util.concurrent.atomic.AtomicInteger(0)
+            module.hook(m).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept { chain ->
+                val r = chain.proceed()
+                val bytes = r as? ByteArray
+                if (bytes != null && bytes.size in 32..1_500_000) {
+                    val self = chain.getThisObject()
+                    val api = runCatching {
+                        self?.javaClass?.getMethod("getApi")?.invoke(self) as? String
+                    }.getOrNull().orEmpty()
+                    val isIdentityApi = api.contains("identitycode", true) || api.contains("identity.code", true)
+                    val isParcelApi = api.isEmpty() || listOf(
+                        "pickup", "package", "express", "parcel", "delivery",
+                        "waybill", "logistic", "homepage", "station", "authcode",
+                    ).any { api.contains(it, ignoreCase = true) }
+                    if (isIdentityApi || isParcelApi) {
+                        val h = java.util.Arrays.hashCode(bytes)
+                        if (lastHash.getAndSet(h) != h) {
+                            val s = String(bytes, Charsets.UTF_8)
+                            if (isIdentityApi) {
+                                runCatching {
+                                    val root = JSONObject(s)
+                                    captureIdentityResponse(module, root.optJSONObject("data") ?: root)
+                                }
+                            } else if (com.crola.pickup.core.JsonScan.looksInteresting(s)) {
+                                handle(module, "mtop.bytes", s)
+                            }
+                        }
+                    }
+                }
+                r
+            }
+            out.add("MtopResponse.getBytedata")
+        } catch (t: Throwable) {
+            module.log(Log.WARN, TAG, "MtopResponse.getBytedata hook skipped: $t")
+        }
         return out
     }
 
@@ -567,6 +608,91 @@ object CainiaoHooks {
             } catch (t: Throwable) {
                 module.log(Log.WARN, TAG, "fastjson $name/${params.size} skipped: $t")
             }
+        }
+        // Hook byte[] overloads reflectively without compile-time FastJSON dependency.
+        for (m in cls.declaredMethods) {
+            if (m.name != "parseObject") continue
+            val pt = m.parameterTypes
+            if (pt.size == 2 && pt[0] == ByteArray::class.java && (pt[1] == Class::class.java || pt[1] == java.lang.reflect.Type::class.java)) {
+                try {
+                    module.hook(m).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept { chain ->
+                        val bytes = chain.getArg(0) as? ByteArray
+                        if (bytes != null && bytes.size in 32..1_500_000) {
+                            val s = String(bytes, Charsets.UTF_8)
+                            if (com.crola.pickup.core.JsonScan.looksInteresting(s)) {
+                                handle(module, "fastjson.parseBytes", s)
+                            }
+                        }
+                        chain.proceed()
+                    }
+                    out.add("fastjson.parseObject(byte[],${pt[1].simpleName})")
+                } catch (_: Throwable) {
+                }
+            }
+        }
+        return out
+    }
+
+    /**
+     * Hooks Cainiao's pickup-page RecyclerView adapter (`PickUpPackageListAdapter.handlePickUpCode`).
+     * In Cainiao 8.11+, `PickUpPackageDTO` has NO `pickupCode` field — the server delivers the pickup
+     * code directly in `title` (rendered with bold authcode font when it contains no Chinese chars)
+     * and metadata in `packageUtArgs` / `packageSlotR1..R3`.
+     */
+    private fun hookPickUpAdapter(module: XposedModule, cl: ClassLoader): List<String> {
+        val out = ArrayList<String>()
+        try {
+            val adapterCls = Class.forName("com.cainiao.wireless.pickup.view.adapter.PickUpPackageListAdapter", false, cl)
+            val dtoCls = Class.forName("com.cainiao.wireless.pickup.entity.stationitem.PickUpPackageDTO", false, cl)
+            val m = adapterCls.declaredMethods.firstOrNull {
+                it.name == "handlePickUpCode" && it.parameterTypes.size == 2 && it.parameterTypes[1] == dtoCls
+            } ?: return out
+            module.hook(m).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept { chain ->
+                val r = chain.proceed()
+                try {
+                    val dto = chain.getArg(1) ?: return@intercept r
+                    val title = runCatching { dtoCls.getField("title").get(dto) as? String }.getOrNull().orEmpty().trim()
+                    val code = if (title.isNotEmpty() && title.none { it in '\u4e00'..'\u9fa5' }) {
+                        com.crola.pickup.core.ParcelFields.pickup(title)
+                    } else {
+                        com.crola.pickup.core.ParcelFields.extractPickupFromText(title)
+                    }
+                    val utArgs = runCatching { dtoCls.getField("packageUtArgs").get(dto) as? Map<*, *> }.getOrNull()
+                    val mailNo = utArgs?.get("mailNo")?.toString().orEmpty().trim()
+                    if (code.isNotEmpty() || mailNo.isNotEmpty()) {
+                        val obj = JSONObject()
+                        if (code.isNotEmpty()) obj.put("pickupCode", code)
+                        if (mailNo.isNotEmpty()) obj.put("mailNo", mailNo)
+                        utArgs?.get("stationName")?.toString()?.takeIf { it.isNotBlank() }?.let { obj.put("stationName", it) }
+                        utArgs?.get("cpName")?.toString()?.takeIf { it.isNotBlank() }?.let { obj.put("cpName", it) }
+                        utArgs?.get("cpCode")?.toString()?.takeIf { it.isNotBlank() }?.let { obj.put("cpCode", it) }
+                        val st = utArgs?.get("logisticsStatus")?.toString().orEmpty().ifEmpty { if (code.isNotEmpty()) "待取件" else "" }
+                        if (st.isNotEmpty()) obj.put("logisticsStatus", st)
+                        for (slot in listOf("packageSlotR1", "packageSlotR2", "packageSlotR3")) {
+                            val labelObj = runCatching { dtoCls.getField(slot).get(dto) }.getOrNull() ?: continue
+                            val txt = runCatching { labelObj.javaClass.getField("text").get(labelObj) as? String }.getOrNull().orEmpty().trim()
+                            if (txt.isNotEmpty()) {
+                                if (!obj.has("stationName") && (txt.contains("驿站") || txt.contains("快递柜") || txt.contains("代收"))) {
+                                    obj.put("stationName", txt.take(40))
+                                }
+                                if (!obj.has("pickupCode")) {
+                                    com.crola.pickup.core.ParcelFields.extractPickupFromText(txt).takeIf { it.isNotEmpty() }?.let {
+                                        obj.put("pickupCode", it)
+                                    }
+                                }
+                            }
+                        }
+                        if (obj.has("pickupCode") || obj.has("mailNo")) {
+                            handle(module, "pickup.adapter", obj.toString())
+                        }
+                    }
+                } catch (_: Throwable) {
+                }
+                r
+            }
+            out.add("PickUpPackageListAdapter.handlePickUpCode")
+        } catch (t: Throwable) {
+            module.log(Log.WARN, TAG, "PickUpPackageListAdapter hook skipped: $t")
         }
         return out
     }

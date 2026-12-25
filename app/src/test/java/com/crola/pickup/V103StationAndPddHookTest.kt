@@ -9,6 +9,7 @@ import com.crola.pickup.model.CainiaoStationCode
 import com.crola.pickup.model.ModuleConfig
 import com.crola.pickup.standalone.cainiao.CainiaoTotpGenerator
 import com.crola.pickup.standalone.pdd.PddStandalone
+import com.crola.pickup.store.IngestHandler
 import com.crola.pickup.ui.barcode.Code128B
 import com.google.zxing.BinaryBitmap
 import com.google.zxing.RGBLuminanceSource
@@ -348,5 +349,212 @@ class V103StationAndPddHookTest {
         val signFound = JsonScan.scan(Apps.PDD, pddSignJson).parcels.single()
         assertEquals("SF0000000000999", signFound.trackingNo)
         assertEquals("482910", signFound.pickupCode)
+    }
+
+    @Test
+    fun pddOrderListExtractsUnreceivedTabsSubOrdersAndNestedShippingMeta() {
+        val respJson = JSONObject(
+            """
+            {
+              "orders": [
+                {
+                  "order_sn": "261225-00000001",
+                  "order_amount": 0,
+                  "shipping_status": 1,
+                  "order_status_prompt": "待收货",
+                  "extra_info": {
+                    "order_hint": {
+                      "ershipping_id": "115",
+                      "ertracking_number": "ZT0000000001001"
+                    }
+                  },
+                  "express_hint": {
+                    "message": "20小时前 运输中 预计今天送达 中通快递：快件正发往示例转运中心"
+                  },
+                  "orders": [
+                    {
+                      "order_sn": "261225-00000001-SUB",
+                      "extra_info": {
+                        "order_hint": {
+                          "ershipping_id": "115",
+                          "ertracking_number": "ZT0000000001099"
+                        }
+                      }
+                    }
+                  ]
+                }
+              ],
+              "express_tab": {
+                "tab_list": [
+                  {
+                    "type": 2,
+                    "tab_name": "待取件",
+                    "orders": [
+                      {
+                        "order_sn": "261225-00000002",
+                        "order_amount": 0,
+                        "shipping_status": 1,
+                        "express_hint": {
+                          "message": "13小时前 运输中 圆通快递：您的快件离开示例分拨中心",
+                          "url": "express_service.html?order_sn=261225-00000002&shipping_id=44&tracking_number=YT0000000001002"
+                        }
+                      },
+                      {
+                        "order_sn": "261225-00000003",
+                        "order_amount": 0,
+                        "express_hint": {
+                          "message": "待取件 邮政快递包裹：您的快件已存入示例驿站，取件码 9-2-3015"
+                        },
+                        "order_buttons": [
+                          {
+                            "type_value": {
+                              "url": "express_service.html?shipping_id=132&tracking_number=YZ0000000001003"
+                            }
+                          }
+                        ]
+                      }
+                    ],
+                    "items": [
+                      {
+                        "tracking_number": "ZT0000000001004",
+                        "pick_code": "6-1-4402",
+                        "station_name": "星光多多驿站"
+                      }
+                    ]
+                  }
+                ]
+              }
+            }
+            """.trimIndent(),
+        )
+        val extracted = PddStandalone.extractOrdersFromResponse(respJson, fromUnreceived = true)
+        assertEquals(4, extracted.orders.size)
+        assertEquals(1, extracted.legoParcels.size)
+        assertEquals("6-1-4402", extracted.legoParcels.single().pickupCode)
+        assertEquals("ZT0000000001004", extracted.legoParcels.single().trackingNo)
+
+        val bySn = extracted.orders.associateBy { it.json.optString("order_sn") }
+        val meta1 = PddStandalone.extractOrderShippingMeta(bySn.getValue("261225-00000001").json)
+        assertEquals("115", meta1.shippingId)
+        assertEquals("ZT0000000001001", meta1.trackingNo)
+        assertEquals("中通快递", meta1.hintCarrier)
+        assertEquals("运输中", meta1.hintStatus)
+
+        val metaSub = PddStandalone.extractOrderShippingMeta(bySn.getValue("261225-00000001-SUB").json)
+        assertEquals("115", metaSub.shippingId)
+        assertEquals("ZT0000000001099", metaSub.trackingNo)
+
+        val meta2 = PddStandalone.extractOrderShippingMeta(bySn.getValue("261225-00000002").json)
+        assertEquals("44", meta2.shippingId)
+        assertEquals("YT0000000001002", meta2.trackingNo)
+        assertEquals("圆通快递", meta2.hintCarrier)
+        assertEquals("运输中", meta2.hintStatus)
+
+        val meta3 = PddStandalone.extractOrderShippingMeta(bySn.getValue("261225-00000003").json)
+        assertEquals("132", meta3.shippingId)
+        assertEquals("YZ0000000001003", meta3.trackingNo)
+        assertEquals("邮政快递包裹", meta3.hintCarrier)
+        assertEquals("待取件", meta3.hintStatus)
+        assertEquals("9-2-3015", meta3.hintPickupCode)
+    }
+
+    @Test
+    fun pddAppHeaderSanitizerRejectsTitanAndPollutedHeaders() {
+        assertFalse(PddStandalone.isUsableAppUa(""))
+        assertFalse(PddStandalone.isUsableAppUa("android/okhttp"))
+        assertFalse(PddStandalone.isUsableAppUa("okhttp/4.12.0"))
+        assertTrue(PddStandalone.isUsableAppUa("Pinduoduo/8.28.0"))
+        assertTrue(PddStandalone.isUsableAppUa("android Mozilla/5.0 phh_android_version/8.28.0"))
+
+        val polluted = """
+            {
+              "p-proc": "titan",
+              "p-proc-time": "123456",
+              "Content-Type": "text/plain",
+              "Referer": "bad",
+              "Accept-Encoding": "gzip",
+              "User-Agent": "android/okhttp",
+              "AccessToken": "SECRET",
+              "Cookie": "api_uid=1",
+              "accept-language": "zh-CN",
+              "x-client-region": "CN",
+              "p-appname": "pinduoduo"
+            }
+        """.trimIndent()
+        val clean = PddStandalone.sanitizeExtraHeaders(polluted)
+        assertEquals(setOf("accept-language", "x-client-region", "p-appname"), clean.keys)
+        assertEquals("zh-CN", clean["accept-language"])
+    }
+
+    @Test
+    fun pddActiveUnreceivedOrderRowCapturedByHookWhileHistoricalCompletedRowStillDropped() {
+        val now = System.currentTimeMillis()
+        val orderListJson = """
+            {
+              "orders": [
+                {
+                  "order_sn": "261225-00000010",
+                  "order_goods": [],
+                  "order_amount": 0,
+                  "shipping_status": 1,
+                  "extra_info": {
+                    "order_hint": {
+                      "ershipping_id": "44",
+                      "ertracking_number": "YT0000000009001"
+                    }
+                  },
+                  "express_hint": {
+                    "message": "13小时前 运输中 圆通快递：您的快件离开示例分拨"
+                  }
+                },
+                {
+                  "order_sn": "261225-00000011",
+                  "order_goods": [],
+                  "order_amount": 0,
+                  "express_hint": {
+                    "message": "待取件 邮政快递包裹：已放入示例驿站，取件码 8-1-2099",
+                    "url": "express_service.html?tracking_number=YZ0000000009002"
+                  }
+                },
+                {
+                  "order_sn": "261225-00000012",
+                  "order_goods": [],
+                  "order_amount": 1990,
+                  "combined_order_status": 4,
+                  "status": 4,
+                  "tracking_number": "YD0000000009003"
+                }
+              ]
+            }
+        """.trimIndent()
+        val scanned = JsonScan.scan(Apps.PDD, orderListJson).parcels
+        assertEquals(2, scanned.size)
+
+        val byTn = scanned.associateBy { it.trackingNo }
+        val transit = byTn.getValue("YT0000000009001")
+        assertEquals("圆通快递", transit.carrier)
+        assertEquals("运输中", transit.status)
+        val cleanTransit = IngestHandler.sanitizeIncomingHookParcel(
+            transit.copy(key = "pdd:10", updatedAt = now),
+            canonicalUid = "demo_uid",
+            canonicalLabel = "演示账号",
+            hasSavedCred = true,
+            now = now,
+        )
+        assertNotNull("Active transit order row must pass sanitizer", cleanTransit)
+
+        val ready = byTn.getValue("YZ0000000009002")
+        assertEquals("8-1-2099", ready.pickupCode)
+        assertEquals("邮政快递包裹", ready.carrier)
+        assertEquals("待取件", ready.status)
+        val cleanReady = IngestHandler.sanitizeIncomingHookParcel(
+            ready.copy(key = "pdd:11", updatedAt = now),
+            canonicalUid = "demo_uid",
+            canonicalLabel = "演示账号",
+            hasSavedCred = true,
+            now = now,
+        )
+        assertNotNull("Active awaiting-pickup order row must pass sanitizer", cleanReady)
+        assertEquals("8-1-2099", cleanReady!!.pickupCode)
     }
 }

@@ -53,7 +53,7 @@ class StoreProvider : ContentProvider() {
     private fun setConfig(extras: Bundle?): Bundle {
         val key = extras?.getString("key")
         val value = extras?.getString("value")
-        if (key != null && value != null && (key == "guard_phone" || key == "auto_fetch" || key == "pdd_login_result" || key == "cainiao_mtop_result")) {
+        if (key != null && value != null && (key == "guard_phone" || key == "auto_fetch" || key == "pdd_login_result" || key == "pdd_sync_result" || key == "cainiao_mtop_result")) {
             db.setConfig(key, value)
             return Bundle().apply { putBoolean("ok", true) }
         }

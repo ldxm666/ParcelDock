@@ -19,10 +19,10 @@ object ParcelTime {
     const val MAX_AGE_MS: Long = 30L * DAY_MS
 
     private val DATETIME_RE = Regex(
-        """\\?"(?:time|operate_time|deliveryDate|signTime|signedTime|receiveTime|consignDate|gmtModified|updateTime|createTime)\\?"\s*:\s*\\?"(20\d{2}-\d{2}-\d{2}(?:[ T]\d{2}:\d{2}(?::\d{2})?)?)\\?"""",
+        """\\?"(?:time|operate_time|deliveryDate|signTime|signedTime|signedDate|receiveTime|consignDate|gotDate|gmtModified|gmtCreate|logisticsGmtModified|logisticsGmtCreated|orderCreateTime|ocurrTimeStr|preOccurTime|occurTime|lastOccurTime|cpPredictTime|predictTime|acceptTime|updateTime|createTime)\\?"\s*:\s*\\?"(20\d{2}-\d{2}-\d{2}(?:[ T]\d{2}:\d{2}(?::\d{2})?)?)\\?"""",
     )
     private val EPOCH_SEC_RE = Regex(
-        """\\?"(?:receive_time|shipping_time|order_time|sign_time|update_time)\\?"\s*:\s*(\d{10,13})(?:\D|$)""",
+        """\\?"(?:receive_time|shipping_time|order_time|sign_time|update_time|logisticsGmtModified|gmtModified|gmtCreate|signedDate|originLastOccurTime)\\?"\s*:\s*\\?"?(\d{10,13})\\?"?(?:\D|$)""",
     )
     private val ORDER_SN_RE = Regex("""(?:pdd:|"order_sn"\s*:\s*")(\d{2})(\d{2})(\d{2})-""")
 

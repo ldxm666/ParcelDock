@@ -50,6 +50,23 @@ object PddHooks {
         Thread(r, "pickup-pdd").apply { isDaemon = true }
     }
 
+    /** Only the main PDD process carries real app headers; helper processes like :titan emit okhttp/titan headers. */
+    private fun isMainProcess(): Boolean {
+        val proc = try {
+            val at = Class.forName("android.app.ActivityThread")
+            at.getMethod("currentProcessName").invoke(null) as? String
+        } catch (_: Throwable) {
+            ""
+        }.orEmpty().trim()
+        return proc.isEmpty() || proc == "com.xunmeng.pinduoduo"
+    }
+
+    private fun isUsableAppUa(ua: String): Boolean {
+        val t = ua.trim()
+        if (t.isEmpty() || t.equals("android/okhttp", ignoreCase = true)) return false
+        return t.contains("Pinduoduo", true) || t.contains("phh_android", true) || t.contains("Mozilla", true)
+    }
+
     fun install(module: XposedModule, cl: ClassLoader) {
         val done = ArrayList<String>()
         done += hookDeviceProfile(module, cl)
@@ -160,7 +177,7 @@ object PddHooks {
             val last = java.util.concurrent.atomic.AtomicReference("")
             module.hook(m).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept { chain ->
                 val r = chain.proceed()
-                if (r is Map<*, *>) {
+                if (r is Map<*, *> && isMainProcess()) {
                     val etag = r["ETag"]?.toString().orEmpty()
                     val lat = r["lat"]?.toString().orEmpty()
                     if (etag.isNotEmpty() || lat.isNotEmpty()) {
@@ -234,10 +251,12 @@ object PddHooks {
                             }
                         } catch (_: Throwable) {
                         }
-                        val ua = known["User-Agent"].orEmpty()
+                        val mainProc = isMainProcess()
+                        val rawUa = known["User-Agent"].orEmpty()
+                        val ua = if (isUsableAppUa(rawUa)) rawUa else ""
                         val info = known["x-pdd-info"].orEmpty()
                         val ui = known["x-app-ui"].orEmpty()
-                        if (info.isNotEmpty() || ui.isNotEmpty()) {
+                        if (mainProc && (ua.isNotEmpty() || info.isNotEmpty() || ui.isNotEmpty())) {
                             val sig = "$ua|$info|$ui"
                             if (last.getAndSet(sig) != sig) {
                                 StoreClient.ingest(
@@ -248,18 +267,21 @@ object PddHooks {
                                 module.log(Log.INFO, TAG, "headers captured ua=${ua.take(80)} info=${info.take(80)} ui=$ui")
                             }
                         }
-                        // Static header blob for the standalone signer.
-                        val stat = org.json.JSONObject()
-                        for (k in STATIC_HEADERS) {
-                            val v = known[k] ?: continue
-                            if (v.isNotEmpty()) stat.put(k, v)
-                        }
-                        if (stat.length() >= 3) {
-                            val js = stat.toString()
-                            if (headersJsonRef.getAndSet(js) != js) {
-                                StoreClient.ingest(
-                                    com.crola.pickup.model.IngestPayload(app = APP, uid = "", headersJson = js)
-                                )
+                        // Static header blob for the standalone signer (main process only; never :titan).
+                        if (mainProc) {
+                            val stat = org.json.JSONObject()
+                            for (k in STATIC_HEADERS) {
+                                val v = known[k] ?: continue
+                                if (k.equals("User-Agent", true) && !isUsableAppUa(v)) continue
+                                if (v.isNotEmpty()) stat.put(k, v)
+                            }
+                            if (stat.length() >= 3) {
+                                val js = stat.toString()
+                                if (headersJsonRef.getAndSet(js) != js) {
+                                    StoreClient.ingest(
+                                        com.crola.pickup.model.IngestPayload(app = APP, uid = "", headersJson = js)
+                                    )
+                                }
                             }
                         }
                         val at = known["AccessToken"].orEmpty()
@@ -292,9 +314,9 @@ object PddHooks {
             module.hook(setHeader).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept { chain ->
                 val r = chain.proceed()
                 try {
-                    if (chain.getArg(0) == "User-Agent") {
+                    if (isMainProcess() && chain.getArg(0) == "User-Agent") {
                         val v = chain.getArg(1)?.toString().orEmpty()
-                        if (v.isNotEmpty() && uaRef.getAndSet(v) != v) {
+                        if (isUsableAppUa(v) && uaRef.getAndSet(v) != v) {
                             StoreClient.ingest(
                                 com.crola.pickup.model.IngestPayload(app = APP, uid = "", ua = v)
                             )
@@ -314,17 +336,20 @@ object PddHooks {
 
     private const val BROKER_ACTION = "io.github.ldxm666.parceldock.action.PDD_LOGIN_REQ"
     private const val BROKER_RESULT_KEY = "pdd_login_result"
+    private const val SYNC_BROKER_RESULT_KEY = "pdd_sync_result"
     private val brokerStarted = java.util.concurrent.atomic.AtomicBoolean(false)
     @Volatile private var appCl: ClassLoader? = null
 
     /**
-     * Experimental login broker: the module app broadcasts a code/login request and this
-     * PDD-process receiver performs it with PDD's own Context + native SecureNative
-     * (anti-token/sdr generated in the real PDD process instead of com.crola.pickup).
-     * Result is written to config pdd_login_result as "<requestId>|http=... body=...".
+     * In-process PDD broker (main process only):
+     *  - kind="api_sync": uses the user's own installed PDD process + SecureNative + live App
+     *    AccessToken to pull unreceived/all orders, /order/{sn}/shipping, /api/express/cabinet/{sn}
+     *    and trackbox packages automatically when standalone direct HTTP cannot reach PDD.
+     *  - kind="sms"/"login": experimental login broker.
      */
     private fun ensureBroker(module: XposedModule, cl: ClassLoader) {
         appCl = cl
+        if (!isMainProcess()) return
         if (!brokerStarted.compareAndSet(false, true)) return
         try {
             val ctx = StoreClient.context() ?: throw IllegalStateException("no context")
@@ -337,20 +362,30 @@ object PddHooks {
                     val reqId = intent.getStringExtra("id") ?: ""
                     val rawBody = intent.getStringExtra("body") ?: ""
                     val clean = intent.getBooleanExtra("clean", false)
-                    module.log(Log.INFO, TAG, "broker request received")
+                    module.log(Log.INFO, TAG, "broker request received kind=$kind")
                     Thread {
-                        val result = try {
-                            brokerLogin(ctx, kind, mobile, code, rawBody, clean)
-                        } catch (t: Throwable) {
-                            "error=${t.javaClass.simpleName}:${t.message}"
+                        if (kind == "api_sync") {
+                            val result = try {
+                                brokerApiSync(module, ctx)
+                            } catch (t: Throwable) {
+                                "error=${t.javaClass.simpleName}:${t.message}"
+                            }
+                            module.log(Log.INFO, TAG, "broker api_sync finished: $result")
+                            StoreClient.pushConfigValue(SYNC_BROKER_RESULT_KEY, "$reqId|$result")
+                        } else {
+                            val result = try {
+                                brokerLogin(ctx, kind, mobile, code, rawBody, clean)
+                            } catch (t: Throwable) {
+                                "error=${t.javaClass.simpleName}:${t.message}"
+                            }
+                            module.log(Log.INFO, TAG, "broker request finished")
+                            StoreClient.pushConfigValue(BROKER_RESULT_KEY, "$reqId|$result")
                         }
-                        module.log(Log.INFO, TAG, "broker request finished")
-                        StoreClient.pushConfigValue(BROKER_RESULT_KEY, "$reqId|$result")
                     }.start()
                 }
             }
             StoreClient.registerModuleReceiver(ctx, receiver, filter)
-            module.log(Log.INFO, TAG, "login broker registered")
+            module.log(Log.INFO, TAG, "login/sync broker registered")
         } catch (t: Throwable) {
             brokerStarted.set(false)
             module.log(Log.WARN, TAG, "login broker skipped: $t")
@@ -359,15 +394,15 @@ object PddHooks {
 
     /**
      * Calls the PDD app's own SecureNative (app class loader) from inside the PDD process.
-     * The module's stub copy is a different Class with the same name; its native calls return
-     * a 475-char anti-token while the app's own returns 495 — so the app class must be used
-     * wherever the process has it (broker path).
+     * Using the host app's own native library avoids version skew against newer PDD releases.
      */
-    private fun appSecureCall(method: String, ctx: android.content.Context, arg: Any?): Any? {
+    private fun appSecureCall(method: String, ctx: android.content.Context, arg: Any?, arg2: Any? = null): Any? {
         val cl = appCl ?: return null
         return try {
             val c = Class.forName("com.xunmeng.pinduoduo.secure.SecureNative", false, cl)
             when (method) {
+                "o" -> c.getMethod("o", android.content.Context::class.java, java.lang.Long::class.java, String::class.java)
+                    .invoke(null, ctx, arg, arg2)
                 "b" -> c.getMethod("b", android.content.Context::class.java, java.lang.Long::class.java)
                     .invoke(null, ctx, arg)
                 "sdr" -> c.getMethod("sdr", android.content.Context::class.java, java.util.Map::class.java)
@@ -377,6 +412,126 @@ object PddHooks {
         } catch (_: Throwable) {
             null
         }
+    }
+
+    private fun brokerApiSync(module: XposedModule, ctx: android.content.Context): String {
+        val (uidRead, tokRead, _) = readAppSession(fallbackUid = cachedUid, allowInvokeX = true)
+        val uid = uidRead.ifEmpty { cachedUid }
+        val tok = tokRead.ifEmpty { cachedToken }.ifEmpty { StoreClient.remoteValue("pdd_access_token").trim() }
+        if (tok.isEmpty()) return "no_token"
+        val etag = StoreClient.remoteValue("pdd_etag").trim()
+        val ts = pddRealTime()
+        val anti = try {
+            (appSecureCall("o", ctx, java.lang.Long.valueOf(ts), etag.ifEmpty { "dummy" }) as? String)
+                ?.takeIf { it.isNotEmpty() }
+                ?: (appSecureCall("b", ctx, java.lang.Long.valueOf(ts)) as? String)
+                ?.takeIf { it.isNotEmpty() }
+                ?: SecureNative.o(ctx, java.lang.Long.valueOf(ts), etag.ifEmpty { "dummy" })
+        } catch (_: Throwable) {
+            ""
+        }
+        val baseHeaders = LinkedHashMap<String, String>()
+        baseHeaders["Content-Type"] = "application/json;charset=UTF-8"
+        baseHeaders["Referer"] = "Android"
+        baseHeaders["AccessToken"] = tok
+        if (etag.isNotEmpty()) baseHeaders["ETag"] = etag
+        StoreClient.remoteValue("pdd_lat").trim().takeIf { it.isNotEmpty() }?.let { baseHeaders["lat"] = it }
+        val storedUa = StoreClient.remoteValue("pdd_ua").trim()
+        baseHeaders["User-Agent"] = if (isUsableAppUa(storedUa)) storedUa else "Pinduoduo/8.28.0"
+        baseHeaders["x-pdd-info"] = StoreClient.remoteValue("pdd_x_pdd_info").trim()
+            .ifEmpty { "bold_free=&bold_product=&front=0&tz=&ccy=" }
+        baseHeaders["x-app-ui"] = StoreClient.remoteValue("pdd_x_app_ui").trim().ifEmpty { "dm=light&zm=1" }
+        if (anti.isNotEmpty()) baseHeaders["anti-token"] = anti
+
+        fun httpCall(method: String, path: String, body: JSONObject?): Pair<Int, String> {
+            val conn = (java.net.URL("https://api.pinduoduo.com" + path).openConnection() as java.net.HttpURLConnection).apply {
+                requestMethod = method
+                connectTimeout = 10_000
+                readTimeout = 15_000
+                doOutput = body != null
+            }
+            return try {
+                baseHeaders.forEach { (k, v) -> conn.setRequestProperty(k, v) }
+                if (body != null) {
+                    conn.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
+                }
+                val code = conn.responseCode
+                val stream = if (code in 200..399) conn.inputStream else conn.errorStream
+                val text = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() } ?: ""
+                code to text
+            } catch (t: Throwable) {
+                -1 to (t.message ?: t.javaClass.simpleName)
+            } finally {
+                conn.disconnect()
+            }
+        }
+
+        val orderSns = LinkedHashSet<String>()
+        var orderCount = 0
+        for (tab in listOf("unreceived", "all")) {
+            val body = JSONObject().apply {
+                put("size", "20")
+                put("offset", "0")
+                put("type", tab)
+                put("key_word", "")
+                put("page_from", 0)
+                put("front_env", 3)
+                put("pay_extend_map", JSONObject())
+                put("lego_cached_template", JSONObject())
+                put("enabled_dark_mode", "2")
+            }
+            val (code, text) = httpCall("POST", "/api/aristotle/order_list_v4?type=$tab", body)
+            if (code in 200..399 && text.startsWith("{")) {
+                handle(module, "broker.orders.$tab", text)
+                runCatching {
+                    val root = JSONObject(text)
+                    fun collectArr(arr: JSONArray?) {
+                        if (arr == null) return
+                        for (i in 0 until arr.length()) {
+                            val o = arr.optJSONObject(i) ?: continue
+                            orderCount++
+                            val sn = o.optString("order_sn").trim()
+                            val completed = o.optInt("status", -1) == 4 || o.optInt("combined_order_status", -1) == 4
+                            val hasHint = o.optJSONObject("express_hint")?.optString("message").orEmpty().isNotBlank()
+                            if (sn.isNotEmpty() && (tab == "unreceived" || !completed || hasHint)) {
+                                orderSns.add(sn)
+                            }
+                        }
+                    }
+                    collectArr(root.optJSONArray("orders"))
+                    collectArr(root.optJSONObject("result")?.optJSONArray("orders"))
+                    val tabs = root.optJSONObject("express_tab")?.optJSONArray("tab_list")
+                    if (tabs != null) {
+                        for (ti in 0 until tabs.length()) {
+                            collectArr(tabs.optJSONObject(ti)?.optJSONArray("orders"))
+                        }
+                    }
+                }
+            }
+        }
+        var detailCount = 0
+        for (sn in orderSns.take(15)) {
+            val encSn = java.net.URLEncoder.encode(sn, "UTF-8")
+            val encUid = java.net.URLEncoder.encode(uid, "UTF-8")
+            val (sc, st) = httpCall("GET", "/order/$encSn/shipping?query_type=1&pdduid=$encUid", null)
+            if (sc in 200..399 && st.startsWith("{")) {
+                detailCount++
+                handle(module, "broker.shipping", st)
+            }
+            val (cc, ct) = httpCall("GET", "/api/express/cabinet/$encSn?enabled_dark_mode=2", null)
+            if (cc in 200..399 && ct.startsWith("{")) {
+                handle(module, "broker.cabinet", ct)
+            }
+        }
+        val (tc, tt) = httpCall("POST", "/api/express_trackbox/list/cabinet/package", JSONObject().put("entry_source", 1))
+        if (tc in 200..399 && tt.startsWith("{")) handle(module, "broker.trackbox", tt)
+        val (stc, stt) = httpCall(
+            "POST",
+            "/api/express_trackbox/station/package",
+            JSONObject().put("entry_source", "APP").put("page", 1).put("size", 20),
+        )
+        if (stc in 200..399 && stt.startsWith("{")) handle(module, "broker.station", stt)
+        return "ok orders=$orderCount active=${orderSns.size} details=$detailCount"
     }
 
     /** PDD's TimeStamp.getRealLocalTimeV2(): device time minus NTP compensation. */
@@ -661,7 +816,7 @@ object PddHooks {
 
     private val STATIC_HEADERS = listOf(
         "User-Agent", "x-pdd-info", "x-app-ui", "X-PDD-QUERIES", "accept-language",
-        "x-client-language", "x-client-region", "p-proc", "p-appname", "p-mediainfo",
+        "x-client-language", "x-client-region", "p-appname", "p-mediainfo",
     )
 
     private val REAL_HEADERS = setOf(
@@ -942,6 +1097,8 @@ object PddHooks {
             s.contains("\"package_out_list\"") ||
             s.contains("\"cabinet_info\"") ||
             s.contains("\"identification_code\"") ||
+            s.contains("\"express_hint\"") ||
+            s.contains("\"ertracking_number\"") ||
             (s.contains("\"tracking_number\"") && (s.contains("\"traces\"") || s.contains("\"shipping_name\"") || s.contains("\"station")))
 
     /** Inspects deserialized PDD express POJOs AFTER Gson finishes populating their fields. */

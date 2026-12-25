@@ -117,8 +117,10 @@ import com.crola.pickup.ui.theme.Radius
 import com.crola.pickup.ui.theme.Space
 import com.crola.pickup.ui.theme.Tokens
 import com.crola.pickup.ui.theme.Type
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 private val ChipShape = RoundedCornerShape(Radius.chip)
 private val PlateShape = RoundedCornerShape(Radius.plate)
@@ -241,21 +243,31 @@ fun HomeScreen(
     val topInset = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
     val bottomInset = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
 
+    var pullSyncing by remember { mutableStateOf(false) }
+
     PullToRefreshBox(
-        isRefreshing = controller.refreshing,
+        isRefreshing = controller.refreshing || pullSyncing,
         onRefresh = {
+            if (pullSyncing) return@PullToRefreshBox
             scope.launch {
-                AutoFetch.maybeRun(context.applicationContext)
-                controller.ensureOutboundFresh(context, outboundChannel, force = true)
-                controller.refresh(initial = false, silent = false)
+                pullSyncing = true
+                try {
+                    withContext(Dispatchers.IO) {
+                        runCatching { AutoFetch.forceRefreshNow(context.applicationContext) }
+                    }
+                    controller.ensureOutboundFresh(context, outboundChannel, force = true)
+                    controller.refresh(initial = false, silent = false)
+                } finally {
+                    pullSyncing = false
+                }
             }
         },
         state = pullState,
         indicator = {
-            if (controller.refreshing || pullState.distanceFraction > 0.01f) {
+            if (controller.refreshing || pullSyncing || pullState.distanceFraction > 0.01f) {
                 PullToRefreshDefaults.Indicator(
                     state = pullState,
-                    isRefreshing = controller.refreshing,
+                    isRefreshing = controller.refreshing || pullSyncing,
                     containerColor = c.surface,
                     color = c.accent,
                     modifier = Modifier

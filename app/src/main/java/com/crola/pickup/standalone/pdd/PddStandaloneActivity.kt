@@ -48,6 +48,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.crola.pickup.standalone.WebProfiles
 import com.crola.pickup.store.CredentialRow
 import com.crola.pickup.store.PickupDb
@@ -138,6 +141,7 @@ private fun PddStandaloneScreen(app: Context, extras: PddExtras, onBack: () -> U
         }
     }
     val scope = rememberCoroutineScope()
+    val lifecycleOwner = LocalLifecycleOwner.current
 
     var creds by remember { mutableStateOf<List<CredentialRow>>(emptyList()) }
     var hookEnv by remember { mutableStateOf(PddStandalone.HookEnvStatus(false, false, false, false, 0)) }
@@ -254,6 +258,28 @@ private fun PddStandaloneScreen(app: Context, extras: PddExtras, onBack: () -> U
         }
         reloadCreds()
         if (extras.auto) startRefreshAll()
+    }
+
+    // Reload hook status & auto-sync whenever the user returns from PDD App.
+    DisposableEffect(lifecycleOwner) {
+        var skippedInitialResume = false
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                if (!skippedInitialResume) {
+                    skippedInitialResume = true
+                } else {
+                    scope.launch {
+                        val hadToken = hookEnv.hasHookToken
+                        reloadCreds()
+                        if (!hadToken && hookEnv.hasHookToken && !refreshBusy) {
+                            startRefreshAll()
+                        }
+                    }
+                }
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
     StandalonePage(
