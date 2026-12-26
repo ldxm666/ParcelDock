@@ -1,6 +1,8 @@
 package com.crola.pickup.standalone.cainiao
 
 import com.crola.pickup.core.ParcelFields
+import com.crola.pickup.core.CainiaoFacts
+import com.crola.pickup.model.Purchase
 import com.crola.pickup.model.Parcel
 import com.crola.pickup.store.ParcelTime
 import org.json.JSONArray
@@ -52,7 +54,11 @@ object ParcelParser {
      * Pickup code rule copied from the app's H5 bundle (`pickupCode` getter):
      *   code = packageStation.authCode; if that is a flag value -> feature.stationOrderPickUpCode.
      */
-    fun parsePackageList(packages: JSONArray?, uid: String, label: String, now: Long): List<Parcel> {
+    fun parsePackageList(packages: JSONArray?, uid: String, label: String, now: Long): List<Parcel> =
+        ParcelFields.combine(parseCards(packages, uid, label, now))
+
+    /** Keep single-waybill conflicts visible until combineLookup has checked every card. */
+    internal fun parseCards(packages: JSONArray?, uid: String, label: String, now: Long): List<Parcel> {
         if (packages == null) return emptyList()
         val out = ArrayList<Parcel>()
         for (i in 0 until packages.length()) {
@@ -60,7 +66,7 @@ object ParcelParser {
             val p = packageToParcel(o, uid, label, now) ?: continue
             out.add(p)
         }
-        return ParcelFields.combine(out)
+        return out
     }
 
     private fun parseJsonObjectOrString(v: Any?): JSONObject? = when (v) {
@@ -84,10 +90,11 @@ object ParcelParser {
     }
 
     private fun packageToParcel(o: JSONObject, uid: String, label: String, now: Long): Parcel? {
-        val st = o.optJSONObject("packageStation")
+        val st = parseJsonObjectOrString(o.opt("packageStation"))
         val feat = parseJsonObjectOrString(o.opt("feature"))
-        val featObj = o.optJSONObject("featureObj")
+        val featObj = parseJsonObjectOrString(o.opt("featureObj"))
         val jumpParams = parseJsonObjectOrString(o.opt("packageJumpParams"))
+        val dto = parseJsonObjectOrString(o.opt("packageInfoDTO")) ?: parseJsonObjectOrString(o.opt("bizData"))
         val detailProse = firstNonBlank(
             o.optString("lastLogisticDetail"),
             o.optString("lastLogisticsDetail"),
@@ -100,11 +107,17 @@ object ParcelParser {
         val tracking = ParcelFields.trackingFrom(o, TRACK_KEYS)
             .ifEmpty { ParcelFields.trackingFrom(st) }
             .ifEmpty { ParcelFields.trackingFrom(jumpParams) }
+            .ifEmpty { ParcelFields.trackingFrom(dto) }
+        if (listOf(st, feat, featObj, jumpParams, dto).any {
+                val nested = ParcelFields.trackingFrom(it, TRACK_KEYS)
+                nested.isNotBlank() && nested != tracking
+            }) return null
         val stationName = firstNonBlank(
             st?.optString("stationName"),
             st?.optString("siteName"),
             st?.optString("postBrandName"),
             jumpParams?.optString("serviceCardTitle"),
+            dto?.optString("stationName"),
             text(o, STATION_NAME_KEYS),
             ParcelFields.extractStationFromText(detailProse),
         )
@@ -115,7 +128,12 @@ object ParcelParser {
             .ifEmpty { ParcelFields.pickupFrom(featObj) }
             .ifEmpty { ParcelFields.pickupFrom(jumpParams) }
             .ifEmpty { ParcelFields.pickupFrom(jumpParams, listOf("authCode")) }
+            .ifEmpty { ParcelFields.pickupFrom(dto) }
+            .ifEmpty { ParcelFields.pickupFrom(dto, listOf("authCode")) }
             .ifEmpty { ParcelFields.pickupFrom(o, PICKUP_KEYS) }
+            .ifEmpty { ParcelFields.pickupFrom(o, listOf("deliveryCode", "stationOrderPickUpCode")) }
+            .ifEmpty { if (st != null || o.has("stationId") || o.has("stationName"))
+                ParcelFields.pickupFrom(o, listOf("authCode")) else "" }
             .ifEmpty { ParcelFields.extractPickupFromText(detailProse) }
             .takeUnless { it.equals(tracking, ignoreCase = true) }.orEmpty()
         if (tracking.isEmpty() && pickup.isEmpty()) return null
@@ -130,18 +148,6 @@ object ParcelParser {
         )
         val status = normalizeStatus(rawStatus)
         val fullJson = o.toString()
-        val explicitTs = maxOf(
-            ParcelTime.parseDateTime(o.optString("signedDate")),
-            ParcelTime.parseDateTime(o.optString("logisticsGmtModified")),
-            ParcelTime.parseDateTime(o.optString("deliveryDate")),
-            ParcelTime.parseDateTime(o.optString("logisticsGmtCreated")),
-        )
-        val eventTs = if (explicitTs > 0L) explicitTs else ParcelTime.eventTimeMs(fullJson, fallbackTs = now)
-        val rawStr = fullJson.take(3000)
-        val isPicked = ParcelFields.collected(status)
-        val isReady = !isPicked && (pickup.isNotEmpty() || ParcelFields.awaitingPickup(status))
-        if (isPicked && ParcelTime.isOlderThan(eventTs, ParcelTime.PICKED_RETENTION_MS, now)) return null
-        if (!isReady && ParcelTime.isOlderThan(eventTs, ParcelTime.MAX_AGE_MS, now)) return null
         val shelf = ParcelFields.stationShelf(st).ifEmpty { ParcelFields.stationShelf(o) }
         val receiverTel = o.optString("receiverTel").filter { it.isDigit() }
         val phoneTail = com.crola.pickup.core.PhoneTail.tail(receiverTel)
@@ -161,35 +167,75 @@ object ParcelParser {
             phoneTail = phoneTail,
             shelf = shelf,
             status = status,
-            updatedAt = eventTs,
-            raw = rawStr,
-        )
+            updatedAt = now,
+            raw = fullJson.take(3000),
+            purchase = Purchase.from(o),
+        ).let { CainiaoFacts.accepted(it, now, fullJson) }
     }
 
     /**
      * Parses `mtop.cainiao.nbopen.miniapp.package.search` response for a single waybill
      * (works for cross-platform parcels delivered to a Cainiao Station, even when `inPackageList=false`).
      */
+    internal fun matchedPackageId(root: JSONObject?, tracking: String): String {
+        val outer = root?.optJSONObject("data") ?: root ?: return ""
+        val inner = outer.optJSONObject("data") ?: outer
+        val info = parseJsonObjectOrString(inner.opt("packageInfo")) ?: return ""
+        if (ParcelFields.trackingFrom(info, TRACK_KEYS) != tracking || tracking.isBlank()) return ""
+        if (listOf(outer, inner).any { node ->
+                ParcelFields.trackingFrom(node, TRACK_KEYS).let { it.isNotEmpty() && it != tracking }
+            }) return ""
+        return info.optString("packageId").trim().takeIf { id ->
+            id.length in 1..96 && !id.equals("null", true) && id.all { it.isLetterOrDigit() || it == '-' || it == '_' }
+        }.orEmpty()
+    }
+
+    internal fun combineLookup(rows: List<Parcel>, tracking: String): Parcel? {
+        val matches = rows.filter { ParcelFields.tracking(it.trackingNo) == tracking }
+        if (matches.isEmpty() || matches.map { it.accountUid }.distinct().size != 1) return null
+        val codes = matches.map { it.pickupCode }.filter { it.isNotEmpty() }.distinct()
+        val tails = matches.map { it.phoneTail }.filter { it.isNotEmpty() }.distinct()
+        if (codes.size > 1 || tails.size > 1) return null
+        val best = matches.firstOrNull { ParcelFields.collected(it.status) }
+            ?: matches.firstOrNull { it.pickupCode.isNotBlank() }
+            ?: matches.firstOrNull { it.raw.contains("\"stationId\"") } ?: matches.first()
+        return ParcelFields.combine(listOf(best) + matches.filter { it !== best }).singleOrNull()
+    }
+
     fun parseMiniappSearch(root: JSONObject?, mailNo: String, uid: String, label: String, now: Long): Parcel? {
         val outer = root?.optJSONObject("data") ?: root ?: return null
         val inner = outer.optJSONObject("data") ?: outer
-        val info = inner.optJSONObject("packageInfo") ?: return null
-        val tracking = ParcelFields.trackingFrom(info, TRACK_KEYS).ifEmpty { ParcelFields.tracking(mailNo) }
-        if (tracking.isEmpty()) return null
+        val info = parseJsonObjectOrString(inner.opt("packageInfo"))
+            ?: parseJsonObjectOrString(inner.opt("packageInfoDTO"))
+            ?: inner.takeIf { it.has("packageStation") || it.has("logisticsStatus") } ?: return null
+        val tracking = ParcelFields.tracking(mailNo)
+        val dto = parseJsonObjectOrString(info.opt("packageInfoDTO"))
+        val actual = ParcelFields.trackingFrom(info, TRACK_KEYS)
+        val envelope = ParcelFields.trackingFrom(inner, TRACK_KEYS)
+            .ifEmpty { ParcelFields.trackingFrom(outer, TRACK_KEYS) }
+        if (ParcelFields.trackingFrom(outer, TRACK_KEYS).let { it.isNotEmpty() && it != tracking }) return null
+        if (tracking.isEmpty() || actual.ifEmpty { envelope }.ifEmpty { ParcelFields.trackingFrom(dto, TRACK_KEYS) } != tracking) return null
+        if (envelope.isNotEmpty() && envelope != tracking) return null
         val detail = firstNonBlank(info.optString("lastLogisticDetail"), inner.optString("subTitle"))
         val rawStatus = firstNonBlank(info.optString("logisticsStatusDesc"), info.optString("logisticsStatus"), inner.optString("title"))
         val status = normalizeStatus(rawStatus)
         val station = ParcelFields.extractStationFromText(detail)
-        val pickup = ParcelFields.pickupFrom(info, PICKUP_KEYS)
+        val packageData = if (actual.isEmpty()) JSONObject(info.toString()).put("mailNo", tracking) else info
+        val extras = listOf("packageStation", "feature", "featureObj", "stationOrderPickUpCode",
+            "stationInfo", "pickupCode", "pickUpCode", "deliveryCode", "stationId", "stationType")
+        val full = JSONObject(packageData.toString())
+        if (inner !== info) for (k in extras) {
+            if (!full.has(k) && !inner.isNull(k)) full.put(k, inner.opt(k))
+        }
+        val conflict = listOf("packageStation", "feature", "featureObj", "packageJumpParams", "packageInfoDTO", "bizData").any {
+            val nested = ParcelFields.trackingFrom(parseJsonObjectOrString(full.opt(it)), TRACK_KEYS)
+            nested.isNotEmpty() && nested != tracking
+        }
+        val match = if (conflict) null else packageToParcel(full, uid, label, now)
+        val pickup = if (conflict) "" else match?.pickupCode.orEmpty()
             .ifEmpty { ParcelFields.extractPickupFromText(detail) }
             .takeUnless { it.equals(tracking, true) }.orEmpty()
         val carrier = firstNonBlank(info.optString("partnerName"), info.optString("partnerCode"))
-        val eventTs = maxOf(
-            ParcelTime.parseDateTime(info.optString("logisticsGmtModified")),
-            ParcelTime.parseDateTime(info.optString("logisticsGmtCreated")),
-        ).takeIf { it > 0L } ?: now
-        val isPicked = ParcelFields.collected(status)
-        if (isPicked && ParcelTime.isOlderThan(eventTs, ParcelTime.PICKED_RETENTION_MS, now)) return null
         return Parcel(
             key = sha1Hex("cainiao|$uid|$pickup|$tracking|$station").take(24),
             app = "cainiao",
@@ -205,9 +251,17 @@ object ParcelParser {
             phoneTail = "",
             shelf = "",
             status = status,
-            updatedAt = eventTs,
+            updatedAt = now,
             raw = info.toString().take(3000),
-        )
+            purchase = Purchase.from(info),
+        ).let { base ->
+            CainiaoFacts.accepted(base.copy(
+                stationName = match?.stationName?.ifBlank { station } ?: station,
+                stationAddress = match?.stationAddress.orEmpty(), phoneTail = match?.phoneTail.orEmpty(),
+                shelf = match?.shelf.orEmpty(), status = status.ifBlank { match?.status.orEmpty() },
+                raw = full.toString().take(3000),
+            ), now, full.toString())
+        }
     }
 
     /**
@@ -217,9 +271,13 @@ object ParcelParser {
      */
     fun parseDetailMailNo(root: JSONObject?, mailNo: String, uid: String, label: String, now: Long): Parcel? {
         val data = root?.optJSONObject("data") ?: root ?: return null
-        val item = data.optJSONArray("result")?.optJSONObject(0) ?: return null
-        val tracking = ParcelFields.trackingFrom(item, TRACK_KEYS).ifEmpty { ParcelFields.tracking(mailNo) }
-        if (tracking.isEmpty()) return null
+        val tracking = ParcelFields.tracking(mailNo).ifEmpty { return null }
+        val results = data.optJSONArray("result")
+            ?: data.optJSONObject("result")?.let { JSONArray().put(it) } ?: return null
+        val item = (0 until results.length()).asSequence().mapNotNull(results::optJSONObject)
+            .singleOrNull { ParcelFields.trackingFrom(it, TRACK_KEYS) == tracking } ?: return null
+        val envelope = ParcelFields.trackingFrom(data, TRACK_KEYS)
+        if (envelope.isNotEmpty() && envelope != tracking) return null
         val statusObj = item.optJSONObject("status")
         val rawStatus = firstNonBlank(statusObj?.optString("statusDesc"), statusObj?.optString("statusCode"))
         val details = item.optJSONArray("detailList")
@@ -230,33 +288,38 @@ object ParcelParser {
         var pickup = ""
         var station = ""
 
-        val ext = item.optJSONObject("extPackageAttr")
-        val svc = ext?.optJSONObject("SERVICE_PROVIDER_SERVICE")
+        val ext = parseJsonObjectOrString(item.opt("extPackageAttr"))
+        val svc = parseJsonObjectOrString(ext?.opt("SERVICE_PROVIDER_SERVICE"))
+        val st = parseJsonObjectOrString(item.opt("packageStation"))
+        if (listOf(st, svc).any { node ->
+                ParcelFields.trackingFrom(node, TRACK_KEYS).let { it.isNotEmpty() && it != tracking }
+            }) return null
         if (svc != null) {
             pickup = ParcelFields.pickupFrom(svc, listOf("deliveryCode", "authCode", "pickupCode", "pickUpCode"))
             station = firstNonBlank(svc.optString("stationName"), svc.optString("name"))
         }
 
+        val card = packageToParcel(item, uid, label, now)
+        pickup = pickup.ifBlank { card?.pickupCode.orEmpty() }
+        station = station.ifBlank { card?.stationName.orEmpty() }
         if (details != null && details.length() > 0) {
-            // detailList is ordered oldest -> newest; inspect newest traces first.
-            for (i in details.length() - 1 downTo maxOf(0, details.length() - 5)) {
-                val d = details.optJSONObject(i) ?: continue
+            // Both newest-first and oldest-first appear in responses.
+            val sorted = (details.length() - 1 downTo 0).mapNotNull(details::optJSONObject)
+                .sortedByDescending { ParcelTime.eventTimeMs(it.toString()) }
+            for (d in sorted.take(5)) {
                 val desc = firstNonBlank(d.optString("desc"), d.optString("standerdDesc"))
-                if (latestDesc.isEmpty()) latestDesc = desc
-                if (latestTs <= 0L) {
-                    latestTs = maxOf(
-                        ParcelTime.parseDateTime(d.optString("ocurrTimeStr")),
-                        ParcelTime.parseDateTime(d.optString("time")),
-                    )
-                }
-                if (latestStatus.isEmpty()) {
-                    latestStatus = firstNonBlank(d.optString("statusDesc"), d.optString("status"))
+                if (d === sorted.first()) {
+                    latestDesc = desc
+                    latestTs = ParcelTime.eventTimeMs(d.toString())
+                    val trace = firstNonBlank(d.optString("actionCode"), d.optString("statusDesc"), d.optString("status"))
+                    latestStatus = CainiaoFacts.status(d.toString(), trace, "").ifEmpty { rawStatus }
+                    if (ParcelFields.collected(desc)) latestStatus = "已签收"
                 }
                 if (carrier.isEmpty()) {
                     carrier = firstNonBlank(d.optString("tpName"), d.optString("orgCode"))
                 }
-                if (pickup.isEmpty() && desc.isNotEmpty()) {
-                    pickup = ParcelFields.extractPickupFromText(desc)
+                if (pickup.isEmpty() && d === sorted.first()) {
+                    pickup = ParcelFields.pickupFrom(d).ifBlank { ParcelFields.extractPickupFromText(desc) }
                 }
                 if (station.isEmpty() && desc.isNotEmpty()) {
                     station = ParcelFields.extractStationFromText(desc)
@@ -264,16 +327,21 @@ object ParcelParser {
             }
         }
         val status = normalizeStatus(latestStatus)
-        val eventTs = if (latestTs > 0L) latestTs else now
+        val eventTs = if (latestTs > 0L) latestTs else ParcelTime.eventTimeMs(item.toString(), fallbackTs = now)
         val isPicked = ParcelFields.collected(status)
         if (isPicked && ParcelTime.isOlderThan(eventTs, ParcelTime.PICKED_RETENTION_MS, now)) return null
         val compactRaw = JSONObject().apply {
             put("mailNo", tracking)
             put("logisticsStatus", statusObj?.optString("statusCode").orEmpty())
+            put("lastOccurTime", eventTs)
             put("logisticsStatusDesc", status)
             if (latestDesc.isNotEmpty()) put("lastLogisticDetail", latestDesc)
             if (station.isNotEmpty()) put("stationName", station)
             if (pickup.isNotEmpty()) put("pickupCode", pickup)
+            for (k in listOf("stationId", "stationType")) {
+                val value = firstNonBlank(st?.optString(k), svc?.optString(k), item.optString(k))
+                if (value.isNotEmpty()) put(k, value)
+            }
         }.toString()
         return Parcel(
             key = sha1Hex("cainiao|$uid|$pickup|$tracking|$station").take(24),
@@ -287,12 +355,13 @@ object ParcelParser {
             stationAddress = "",
             carrier = carrier,
             trackingNo = tracking,
-            phoneTail = "",
-            shelf = "",
-            status = status,
+            phoneTail = card?.phoneTail.orEmpty(),
+            shelf = card?.shelf.orEmpty(),
+            status = status.ifBlank { card?.status.orEmpty() },
             updatedAt = eventTs,
             raw = compactRaw.take(3000),
-        )
+            purchase = Purchase.from(item),
+        ).let { CainiaoFacts.accepted(it, now) }
     }
 
     private fun firstNonBlank(vararg values: String?): String {
@@ -318,7 +387,8 @@ object ParcelParser {
         if (depth > 12) return
         when (node) {
             is JSONObject -> {
-                if (node.has("packageStation") || node.optJSONObject("feature")?.has("stationOrderPickUpCode") == true) {
+                if (node.has("packageStation") || node.has("feature") || node.has("logisticsStatus") ||
+                    node.has("logisticStatus") || node.has("packageJumpParams")) {
                     packageToParcel(node, uid, label, now)?.let { out.add(it) }
                 } else if (looksLikeParcel(node)) {
                     val parcel = toParcel(node, uid, label, now)
@@ -328,6 +398,10 @@ object ParcelParser {
                 while (keys.hasNext()) {
                     val key = keys.next()
                     if (key == "packageStation" || key == "feature") continue
+                    if (key.lowercase().replace("_", "") in setOf("history", "historylist", "historypackages",
+                        "historypackagelist", "signedhistory", "deletedpackages", "searchhistory")) continue
+                    if (key in setOf("packageUtArgs", "packageJumpParams", "featureObj", "detailList") &&
+                        ParcelFields.trackingFrom(node, TRACK_KEYS).isNotEmpty()) continue
                     val value = node.opt(key)
                     if (value is JSONObject || value is JSONArray) {
                         walk(value, uid, label, now, out, depth + 1)
@@ -387,7 +461,8 @@ object ParcelParser {
             status = status,
             updatedAt = now,
             raw = o.toString().take(1500),
-        )
+            purchase = Purchase.from(o),
+        ).let { CainiaoFacts.accepted(it, now, o.toString()) }
     }
 
     private fun text(o: JSONObject, keys: List<String>): String {

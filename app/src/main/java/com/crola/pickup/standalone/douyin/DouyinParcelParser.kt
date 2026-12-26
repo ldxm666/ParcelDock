@@ -145,7 +145,7 @@ object DouyinParcelParser {
                     eventTs = ParcelTime.eventTimeMs(p.raw, fallbackTs = now),
                     raw = p.raw,
                     now = now,
-                ) ?: continue
+                )?.copy(purchase = p.purchase) ?: continue
                 out.putIfAbsent(clean.key, clean)
             }
         }
@@ -304,7 +304,7 @@ object DouyinParcelParser {
             eventTs = eventTs,
             raw = raw,
             now = now,
-        )
+        )?.copy(purchase = com.crola.pickup.model.Purchase.from(obj))
     }
 
     private fun buildValidatedParcel(

@@ -344,6 +344,7 @@ object Capture {
                 append(app).append('|').append(uid).append('|')
                 for (p in f.parcels) {
                     append(p.pickupCode).append(',').append(p.trackingNo).append(',')
+                    if (!p.purchase.isEmpty) append(p.purchase.hashCode()).append(',')
                     append(p.status).append(',').append(p.stationName).append(',')
                     append(p.carrier).append(',').append(p.shelf).append(',').append(p.barcode).append(';')
                 }

@@ -95,8 +95,7 @@ class MtopClient(cookieHeader: String, private val appKey: String = H5_APP_KEY) 
             )
             Log.d(
                 TAG,
-                "mtop call api=$api v=$version attempt=$attempt http=${http.code} ret=${last.retText()} " +
-                    "tokenIssued=$tokenIssued cookieNames=${jar.keys.joinToString(",")}",
+                "mtop call api=$api v=$version attempt=$attempt http=${http.code} ret=${last.retCode}",
             )
 
             val tokenFailure = retCode == "FAIL_SYS_TOKEN_EMPTY" ||

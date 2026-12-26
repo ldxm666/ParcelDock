@@ -159,6 +159,7 @@ private fun CainiaoStandaloneScreen(app: Context, onBack: () -> Unit) {
                     resultTone = Tone.DANGER
                     return@launch
                 }
+                com.crola.pickup.service.AutoFetch.requestStationSync(app)
                 lastSavedUid[0] = uid
                 if (showLogin) {
                     showLogin = false
@@ -349,6 +350,7 @@ private fun CainiaoStandaloneScreen(app: Context, onBack: () -> Unit) {
                 }.getOrNull()
                 lines.add(if (idRes?.ok == true) "菜鸟出库码已同步" else idRes?.error ?: "出库码未同步")
                 IngestHandler.notifyDataChanged(app)
+                if (completed > 0) com.crola.pickup.service.AutoFetch.requestStationSync(app)
                 Triple(lines, totalWritten, completed == rows.size && idRes?.ok == true)
             }
             refreshingAll = false

@@ -154,12 +154,10 @@ object IngestHandler {
                 if (accessToken.isNotEmpty()) {
                     val prevTok = db.getConfig("pdd_access_token")
                     db.setConfig("pdd_access_token", accessToken)
-                    // Hook-first: whenever the real PDD App supplies a live AccessToken, ALWAYS
-                    // keep the account credential upgraded to kind="pdd_access_token" (replacing
-                    // stale/kicked H5 tokens even if config previously saw the same App token).
-                    val existingPdd = db.accounts().firstOrNull {
-                        it.app == Apps.PDD && !it.uid.startsWith("phone:") && it.uid != "unknown"
-                    }
+                    // A device-only observation cannot identify a saved account by recency.
+                    val owner = root.optString("uid").trim().takeIf { it.isNotEmpty() }
+                        ?: db.credentials(Apps.PDD).singleOrNull { it.token == accessToken }?.uid
+                    val existingPdd = db.accounts().singleOrNull { it.app == Apps.PDD && it.uid == owner }
                     if (existingPdd != null) {
                         val prevCred = db.credentials(Apps.PDD).firstOrNull { it.uid == existingPdd.uid }
                         val needsUpgrade = prevCred == null ||
@@ -188,7 +186,7 @@ object IngestHandler {
                     identityUpdated = savePassiveCainiaoTotpSeed(db, cainiaoTotpSeedJson) || identityUpdated
                 }
             }
-            var uid = root.optString("uid")
+            var uid = root.optString("uid").trim()
             // Normalize the standalone-login prefix so hook captures and standalone
             // captures attribute to the same account row.
             if (app == Apps.CAINIAO && uid.startsWith("cn:")) uid = uid.removePrefix("cn:")
@@ -198,7 +196,8 @@ object IngestHandler {
             // "phone:*" accounts, and collapse "unknown" into an existing real account when one
             // exists. If no real account exists yet but real Hook parcels arrived, store them under
             // a temporary "hook_default" bucket that auto-merges once the real UID is seen.
-            if (uid.startsWith("phone:") || uid == "unknown") {
+            if (uid.startsWith("phone:") || uid in setOf("unknown", "null", "0", "-1", HOOK_FALLBACK_UID) ||
+                uid.isBlank() && hasIncomingParcels) {
                 val existingReal = db.accounts().singleOrNull {
                     it.app == app && !it.uid.startsWith("phone:") && it.uid != "unknown" && it.uid != HOOK_FALLBACK_UID
                 }
@@ -228,14 +227,6 @@ object IngestHandler {
                 return Bundle().apply { putBoolean("ok", false); putString("error", "no uid") }
             }
             val now = System.currentTimeMillis()
-            if (app == Apps.CAINIAO) {
-                // Merge the legacy "cn:<uid>" row written by early standalone builds.
-                db.mergeAccount(app, "cn:$uid", uid)
-            }
-            if (uid != HOOK_FALLBACK_UID && db.accounts().none { it.app == app && it.uid != uid && it.uid != HOOK_FALLBACK_UID }) {
-                // Merge any early Hook parcels captured before the real UID was observed.
-                db.mergeAccount(app, HOOK_FALLBACK_UID, uid)
-            }
             val incomingLabel = root.optString("label").let {
                 when {
                     it.startsWith("尾号") -> ""
@@ -267,8 +258,9 @@ object IngestHandler {
             }
             val n = db.upsertParcels(ParcelFields.combine(parcels))
             val needsEnrich = app == Apps.PDD && parcels.any {
-                it.pickupCode.isEmpty() && !ParcelFields.collected(it.status) &&
-                    (it.raw.contains("\"express_hint\"") || it.raw.contains("\"ertracking_number\""))
+                com.crola.pickup.core.StationMatch.canQuery(it, now) &&
+                    (com.crola.pickup.core.StationMatch.tentative(it) || ParcelFields.awaitingPickup(it.status) ||
+                        it.raw.contains("\"express_hint\"") || it.raw.contains("\"ertracking_number\""))
             }
             Bundle().apply {
                 putBoolean("ok", true)
@@ -341,15 +333,17 @@ object IngestHandler {
      * status codes ("4"/"20"), or buyer home addresses masquerading as pickup stations.
      */
     internal fun sanitizeIncomingHookParcel(
-        p: Parcel,
+        incoming: Parcel,
         canonicalUid: String,
         canonicalLabel: String,
         hasSavedCred: Boolean,
         now: Long,
     ): Parcel? {
-        val tracking = ParcelFields.tracking(p.trackingNo)
-        val pickup = ParcelFields.pickup(p.pickupCode).takeUnless { it.equals(tracking, true) }.orEmpty()
+        val tracking = ParcelFields.tracking(incoming.trackingNo)
+        val pickup = ParcelFields.pickup(incoming.pickupCode).takeUnless { it.equals(tracking, true) }.orEmpty()
         if (tracking.isEmpty() && pickup.isEmpty()) return null
+        val corrected = com.crola.pickup.core.PddFacts.normalize(incoming.copy(pickupCode = pickup))
+        val p = com.crola.pickup.core.CainiaoFacts.accepted(corrected, now) ?: return null
         val raw = p.raw
         if (raw.contains("\"smsCode\"", true) || raw.contains("\"loginCode\"", true) ||
             raw.contains("\"captcha\"", true)) return null
@@ -414,7 +408,7 @@ object IngestHandler {
         }
 
         // 5. Retention gate: exclude picked > 3 days and non-ready > 30 days.
-        val realTs = ParcelTime.eventTimeMs(raw, p.key, fallbackTs = p.updatedAt)
+        val realTs = ParcelTime.retentionTime(p)
         val isReady = !effectivePicked && pickup.isNotEmpty()
         if (effectivePicked && ParcelTime.isOlderThan(realTs, ParcelTime.PICKED_RETENTION_MS, now)) return null
         if (!isReady && ParcelTime.isOlderThan(realTs, ParcelTime.MAX_AGE_MS, now)) return null

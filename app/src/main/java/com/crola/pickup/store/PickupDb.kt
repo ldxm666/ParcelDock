@@ -5,6 +5,10 @@ import android.content.Context
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
 import com.crola.pickup.core.ParcelFields
+import com.crola.pickup.core.CainiaoFacts
+import com.crola.pickup.core.PddFacts
+import com.crola.pickup.core.StationMatch
+import com.crola.pickup.model.Purchase
 import com.crola.pickup.model.AccountInfo
 import com.crola.pickup.model.Apps
 import com.crola.pickup.model.CainiaoStationCode
@@ -27,7 +31,9 @@ data class AccountRow(
     val phone: String,
     val lastSeen: Long,
     val parcelCount: Int,
-)
+) {
+    val selectionKey: String get() = "$app|$uid"
+}
 
 data class ScreenIngestItem(
     val key: String,
@@ -83,9 +89,12 @@ class PickupDb(private val ctx: Context) : SQLiteOpenHelper(ctx, NAME, null, VER
         )
         db.execSQL("INSERT OR IGNORE INTO config(k, v) VALUES('guard_phone', '')")
         db.execSQL("INSERT OR IGNORE INTO config(k, v) VALUES('auto_fetch', '1')")
+        installV12(db)
+        CainiaoViews.install(db)
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
+        if (oldVersion < 12) installV12(db)
         if (oldVersion < 2) {
             db.execSQL("ALTER TABLE parcels ADD COLUMN barcode TEXT NOT NULL DEFAULT ''")
         }
@@ -127,7 +136,225 @@ class PickupDb(private val ctx: Context) : SQLiteOpenHelper(ctx, NAME, null, VER
         if (oldVersion < 11) {
             upgradeDedupeAndPruneV11(db)
         }
+        if (oldVersion < 12) upgradeV12(db)
+        if (oldVersion < 13) {
+            CainiaoViews.install(db)
+            if (oldVersion == 12) {
+                for (p in loadAllForMatch(db)) {
+                    val enriched = p.purchase.fill(Purchase.fromRaw(p.raw))
+                    if (enriched != p.purchase) db.execSQL(
+                        "UPDATE parcels SET purchase=? WHERE pkey=?", arrayOf(enriched.encode(), p.key))
+                }
+            }
+            CainiaoViews.discover(db) { loadAllForMatch(db) }
+        }
+        if (oldVersion < 14) {
+            // Earlier clients could store an OUT_CABINET trace as waiting, even with a stale code.
+            for (row in loadAllForMatch(db)) {
+                val fixed = PddFacts.normalize(row)
+                if (fixed != row) db.execSQL("UPDATE parcels SET status=?,updated_at=? WHERE pkey=?",
+                    arrayOf(fixed.status, fixed.updatedAt, fixed.key))
+            }
+            pruneExpiredInternal(db, System.currentTimeMillis())
+        }
     }
+
+    private fun installV12(db: SQLiteDatabase) {
+        for (column in listOf("purchase", "note", "cover_id")) {
+            db.execSQL("ALTER TABLE parcels ADD COLUMN $column TEXT NOT NULL DEFAULT ''")
+        }
+        db.execSQL("""CREATE TABLE account_aliases(app TEXT NOT NULL, alias TEXT NOT NULL,
+            canonical TEXT NOT NULL, PRIMARY KEY(app,alias))""")
+        db.execSQL("CREATE INDEX idx_waybill ON parcels(tracking_no COLLATE NOCASE,app,account_uid)")
+        db.execSQL("CREATE TABLE parcel_covers(id TEXT PRIMARY KEY NOT NULL, image BLOB NOT NULL)")
+        for (action in listOf("DELETE", "UPDATE OF cover_id")) {
+            val name = action.substringBefore(" ")
+            db.execSQL("""CREATE TRIGGER release_cover_$name AFTER $action ON parcels WHEN OLD.cover_id<>''
+                BEGIN DELETE FROM parcel_covers WHERE id=OLD.cover_id
+                AND NOT EXISTS (SELECT 1 FROM parcels WHERE cover_id=OLD.cover_id); END""")
+        }
+    }
+
+    private fun upgradeV12(db: SQLiteDatabase) {
+        val now = System.currentTimeMillis()
+        for (p in loadAllForMatch(db)) {
+            val resolved = CainiaoFacts.accepted(p, now)
+            if (resolved == null) {
+                // A metadata-only stub is not a permanent dismissal. A genuine later event can still arrive.
+                val status = CainiaoFacts.status(p.raw, p.status, p.pickupCode)
+                if (ParcelFields.collected(status)) {
+                    recordDismissedInternal(db, p.key, p.app, p.trackingNo, p.pickupCode, now)
+                }
+                db.delete("parcels", "pkey=?", arrayOf(p.key))
+                continue
+            }
+            val normalized = ParcelFields.tracking(p.trackingNo).ifBlank { p.trackingNo.trim().uppercase() }
+            db.execSQL("UPDATE parcels SET tracking_no=?, purchase=?, status=?, updated_at=? WHERE pkey=?",
+                arrayOf(normalized, Purchase.fromRaw(p.raw).encode(), resolved.status, resolved.updatedAt, p.key))
+        }
+        for (app in listOf(Apps.PDD, Apps.CAINIAO)) AccountDirectory.reconcile(db, app)
+        foldDuplicateShipments(db)
+        linkStationRows(db, now)
+        pruneExpiredInternal(db, now)
+    }
+
+    private inline fun <T> write(block: (SQLiteDatabase) -> T): T {
+        val db = writableDatabase
+        db.beginTransaction()
+        return try {
+            val result = block(db)
+            db.setTransactionSuccessful()
+            result
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    private fun foldDuplicateShipments(db: SQLiteDatabase) {
+        val groups = loadAllForMatch(db).groupBy { it.app to it.accountUid }
+        for (rows in groups.values) {
+            val tracked = rows.filter { it.trackingNo.isNotEmpty() }.groupBy { it.trackingNo.uppercase() }
+            val groupsByWaybill = tracked.mapValues { it.value.toMutableList() }
+            val noTrack = mutableListOf<MutableList<Parcel>>()
+            for (p in rows.filter { it.trackingNo.isEmpty() && it.pickupCode.isNotEmpty() }) {
+                val possible = groupsByWaybill.values.filter { group -> group.any { ParcelFields.compatible(it, p) } }
+                val target = possible.singleOrNull() ?: noTrack.singleOrNull { group -> group.all { ParcelFields.compatible(it, p) } }
+                if (target == null) noTrack.add(mutableListOf(p)) else target.add(p)
+            }
+            for (duplicates in groupsByWaybill.values + noTrack) {
+                if (duplicates.size < 2) continue
+                val keep = duplicates.first()
+                fun nonEmpty(field: (Parcel) -> String) = duplicates.firstNotNullOfOrNull { field(it).ifBlank { null } }.orEmpty()
+                val best = duplicates.maxBy { if (it.status == "已取件") 4 else statusRank(it.status, it.raw) }
+                val cv = ContentValues().apply {
+                    put("status", best.status)
+                    put("raw", best.raw.ifBlank { nonEmpty { it.raw } })
+                    put("updated_at", best.updatedAt)
+                    put("pickup_code", nonEmpty { it.pickupCode })
+                    put("code_type", nonEmpty { it.codeType })
+                    put("carrier", nonEmpty { it.carrier })
+                    put("barcode", nonEmpty { it.barcode })
+                    put("station", nonEmpty { it.stationName })
+                    put("address", nonEmpty { it.stationAddress })
+                    put("shelf", nonEmpty { it.shelf })
+                    put("phone_tail", nonEmpty { it.phoneTail })
+                    put("account_label", nonEmpty { it.accountLabel })
+                    put("purchase", duplicates.fold(Purchase()) { acc, row -> acc.fill(row.purchase) }.encode())
+                    put("note", duplicates.map { it.note }.filter { it.isNotEmpty() }.distinct().joinToString(" · ").take(160))
+                    put("cover_id", nonEmpty { it.coverId })
+                }
+                db.update("parcels", cv, "pkey=?", arrayOf(keep.key))
+                for (other in duplicates.drop(1)) db.delete("parcels", "pkey=?", arrayOf(other.key))
+            }
+        }
+    }
+
+    /** A result from the one visible search must still match a unique, uncoded PDD source. */
+    internal fun saveVisiblePickup(source: Parcel, code: String): Boolean = write { db ->
+        val tn = ParcelFields.tracking(source.trackingNo)
+        val current = com.crola.pickup.core.ImportPolicy.unique(loadAllForMatch(db), tn, System.currentTimeMillis())
+            ?: return@write false
+        if (current.key != source.key || current.accountUid != source.accountUid ||
+            code.isBlank() || com.crola.pickup.core.ImportPolicy.labelledCode(tn, listOf("取件码 " + code)) != code
+        ) return@write false
+        writeConfirmed(db, current, tn, code)
+    }
+
+    /** Only the confirmed code is saved. Never store the notification or overwrite an existing code. */
+    fun confirmNotice(key: String, trackingNo: String, code: String): Boolean = write { db ->
+        val row = db.rawQuery("SELECT $COLUMNS FROM parcels WHERE pkey=?", arrayOf(key))
+            .use { if (it.moveToFirst()) readParcel(it) else null } ?: return@write false
+        writeConfirmed(db, row, ParcelFields.tracking(trackingNo), code)
+    }
+
+    private fun writeConfirmed(db: SQLiteDatabase, row: Parcel, tn: String, code: String): Boolean {
+        val key = row.key
+        val now = System.currentTimeMillis()
+        if (!StationMatch.canQuery(row, now) || tn != ParcelFields.tracking(row.trackingNo) ||
+            code.isBlank() || code != ParcelFields.noticeCode(code, tn) ||
+            isBlockedByDismissedInternal(db, key, row.app, tn, code, now)) return false
+        val cv = ContentValues().apply {
+            put("pickup_code", code)
+            put("code_type", "pickup_code")
+            put("status", "待取件")
+        }
+        return db.update("parcels", cv, "pkey=? AND pickup_code=''", arrayOf(key)) == 1
+    }
+
+    /** Look up again inside the transaction so a response cannot undo a deletion or manual collection. */
+    fun applyStationResult(key: String, result: Parcel): Boolean = write { db ->
+        val current = db.rawQuery("SELECT $COLUMNS FROM parcels WHERE pkey=?", arrayOf(key))
+            .use { if (it.moveToFirst()) readParcel(it) else null } ?: return@write false
+        writeStationResult(db, current, result, System.currentTimeMillis())
+    }
+
+    private fun writeStationResult(db: SQLiteDatabase, p: Parcel, station: Parcel, now: Long): Boolean {
+        val next = StationMatch.merge(p, station, now) ?: return false
+        if (next.copy(updatedAt = p.updatedAt) == p) return false
+        if (isBlockedByDismissedInternal(db, p.key, p.app, p.trackingNo, next.pickupCode, now)) return false
+        val cv = ContentValues().apply {
+            put("pickup_code", next.pickupCode)
+            put("code_type", next.codeType)
+            put("station", next.stationName)
+            put("address", next.stationAddress)
+            put("carrier", next.carrier)
+            put("shelf", next.shelf)
+            put("status", next.status)
+            put("updated_at", next.updatedAt)
+        }
+        return db.update("parcels", cv, "pkey=?", arrayOf(p.key)) == 1
+    }
+
+    /** Source rows remain available to their own account filters. Enrich only exact, unambiguous waybills. */
+    private fun linkStationRows(db: SQLiteDatabase, now: Long) {
+        val all = db.rawQuery("""SELECT $COLUMNS FROM parcels WHERE tracking_no<>'' AND app IN ('pdd','cainiao')
+            AND tracking_no COLLATE NOCASE IN (SELECT tracking_no FROM parcels WHERE tracking_no<>''
+            AND app IN ('pdd','cainiao') GROUP BY tracking_no COLLATE NOCASE HAVING COUNT(DISTINCT app)=2)""", null)
+            .use { c -> buildList { while (c.moveToNext()) add(readParcel(c)) } }
+        for (rows in all.groupBy { it.trackingNo.uppercase() }.values) {
+            val order = rows.singleOrNull { it.app == Apps.PDD } ?: continue
+            val station = rows.singleOrNull { it.app == Apps.CAINIAO } ?: continue
+            if (order.phoneTail.isNotBlank() && station.phoneTail.isNotBlank() && order.phoneTail != station.phoneTail) continue
+            writeStationResult(db, order, station, now)
+            if (order.note.isNotEmpty() || order.coverId.isNotEmpty() || station.note.isNotEmpty() || station.coverId.isNotEmpty()) {
+                db.execSQL("""UPDATE parcels SET note=CASE WHEN note='' THEN ? ELSE note END,
+                    cover_id=CASE WHEN cover_id='' THEN ? ELSE cover_id END WHERE pkey IN (?,?)""",
+                    arrayOf(order.note.ifEmpty { station.note }, order.coverId.ifEmpty { station.coverId }, order.key, station.key))
+            }
+        }
+    }
+
+    /** Custom images are small re-encoded JPEGs, never external paths or picker grants. */
+    fun saveAppearance(key: String, note: String, image: ByteArray? = null, resetCover: Boolean = false): Boolean = write { db ->
+        val target = db.rawQuery("SELECT $COLUMNS FROM parcels WHERE pkey=?", arrayOf(key))
+            .use { if (it.moveToFirst()) readParcel(it) else null } ?: return@write false
+        val matches = if (target.trackingNo.isEmpty()) listOf(target)
+            else loadAllForMatch(db).filter { it.trackingNo.equals(target.trackingNo, true) &&
+                (it.phoneTail.isBlank() || target.phoneTail.isBlank() || it.phoneTail == target.phoneTail) }
+        val links = CainiaoViews.read(db).filter { it.joined }.associate { it.hook to it.web }
+        val owners = matches.map { p ->
+            p.app to if (p.app == Apps.CAINIAO) links[p.accountUid] ?: p.accountUid else p.accountUid
+        }
+        val keys = if (owners.distinctBy { it.first }.size == owners.distinct().size) matches else listOf(target)
+        val cv = ContentValues().apply { put("note", note.trim().take(160)) }
+        when {
+            image != null -> {
+                require(image.size in 1..262144)
+                val id = java.util.UUID.randomUUID().toString()
+                db.execSQL("INSERT INTO parcel_covers(id,image) VALUES(?,?)", arrayOf(id, image))
+                cv.put("cover_id", id)
+            }
+            resetCover -> cv.put("cover_id", "")
+        }
+        keys.forEach { db.update("parcels", cv, "pkey=?", arrayOf(it.key)) }
+        true
+    }
+
+    fun readCover(id: String): ByteArray? =
+        readableDatabase.rawQuery("SELECT image FROM parcel_covers WHERE id=?", arrayOf(id))
+            .use { if (it.moveToFirst()) it.getBlob(0) else null }
+
+
 
     /**
      * DB v11 upgrade:
@@ -458,32 +685,6 @@ class PickupDb(private val ctx: Context) : SQLiteOpenHelper(ctx, NAME, null, VER
         }
     }
 
-    override fun onOpen(db: SQLiteDatabase) {
-        super.onOpen(db)
-        if (legacyMerged) return
-        legacyMerged = true
-        // Merge legacy standalone-login rows ("cn:<unb>") into the canonical "<unb>" row.
-        try {
-            val legacy = ArrayList<String>()
-            db.rawQuery("SELECT uid FROM accounts WHERE app = 'cainiao' AND uid LIKE 'cn:%'", null).use { c ->
-                while (c.moveToNext()) legacy.add(c.getString(0))
-            }
-            for (old in legacy) {
-                val target = old.removePrefix("cn:")
-                db.beginTransaction()
-                try {
-                    db.execSQL("UPDATE parcels SET account_uid = ? WHERE app = 'cainiao' AND account_uid = ?", arrayOf(target, old))
-                    db.execSQL("DELETE FROM accounts WHERE app = 'cainiao' AND uid = ?", arrayOf(old))
-                    db.execSQL("UPDATE credentials SET uid = ? WHERE app = 'cainiao' AND uid = ?", arrayOf(target, old))
-                    db.setTransactionSuccessful()
-                } finally {
-                    db.endTransaction()
-                }
-            }
-        } catch (_: Throwable) {
-        }
-    }
-
     /** Older captures missed Cainiao's logisticStatus; recover a readable status from raw JSON. */
     private fun backfillStatus(db: SQLiteDatabase) {
         try {
@@ -504,32 +705,29 @@ class PickupDb(private val ctx: Context) : SQLiteOpenHelper(ctx, NAME, null, VER
 
 
 
-    fun upsertAccount(app: String, uid: String, label: String, phone: String, now: Long) {
-        // Normalize the legacy standalone-login prefix ("cn:<uid>") so both capture
-        // paths (hook ingest + standalone fetch) share one account row.
-        val normUid = if (app == "cainiao" && uid.startsWith("cn:")) uid.removePrefix("cn:") else uid
-        if (normUid != uid) {
-            mergeAccount(app, uid, normUid)
-        }
-        val db = writableDatabase
-        db.execSQL(
-            "INSERT OR IGNORE INTO accounts(app, uid, label, phone, last_seen) VALUES(?,?,?,?,?)",
-            arrayOf(app, normUid, label, phone, now),
-        )
-        db.execSQL(
-            "UPDATE accounts SET label = CASE WHEN ?<>'' THEN ? ELSE label END, " +
-                "phone = CASE WHEN ?<>'' THEN ? ELSE phone END, last_seen = ? WHERE app = ? AND uid = ?",
-            arrayOf(label, label, phone, phone, now, app, normUid),
-        )
+    fun upsertAccount(app: String, uid: String, label: String, phone: String, now: Long) = write { db ->
+        val normUid = AccountDirectory.resolve(db, app, uid)
+        db.execSQL("INSERT OR IGNORE INTO accounts(app,uid,label,phone,last_seen) VALUES(?,?,?,?,?)",
+            arrayOf(app, normUid, label, phone, now))
+        db.execSQL("""UPDATE accounts SET label=CASE WHEN ?<>'' THEN ? ELSE label END,
+            phone=CASE WHEN ?<>'' THEN ? ELSE phone END, last_seen=MAX(last_seen,?) WHERE app=? AND uid=?""",
+            arrayOf(label, label, phone, phone, now, app, normUid))
+        if (AccountDirectory.reconcile(db, app)) foldDuplicateShipments(db)
     }
 
-    /** Multi-account credential store: one token/cookie bundle per (app, uid). */
-    fun upsertCredential(app: String, uid: String, token: String, kind: String, now: Long) {
-        val normUid = if (app == "cainiao" && uid.startsWith("cn:")) uid.removePrefix("cn:") else uid
-        writableDatabase.execSQL(
-            "INSERT OR REPLACE INTO credentials(app, uid, token, kind, updated_at) VALUES(?,?,?,?,?)",
-            arrayOf(app, normUid, token, kind, now),
-        )
+    fun upsertCredential(app: String, uid: String, token: String, kind: String, now: Long) = write { db ->
+        val normUid = AccountDirectory.resolve(db, app, uid)
+        db.execSQL("INSERT OR REPLACE INTO credentials(app,uid,token,kind,updated_at) VALUES(?,?,?,?,?)",
+            arrayOf(app, normUid, token, kind, now))
+        if (AccountDirectory.reconcile(db, app)) foldDuplicateShipments(db)
+        if (app == Apps.CAINIAO) CainiaoViews.discover(db) { loadAllForMatch(db) }
+    }
+
+    fun cainiaoViews(): List<CainiaoView> = CainiaoViews.read(readableDatabase)
+
+    fun setJoined(pair: CainiaoView, joined: Boolean) = write { db ->
+        db.execSQL("UPDATE cainiao_views SET joined=? WHERE web_uid=? AND hook_uid=?",
+            arrayOf(if (joined) 1 else 0, pair.web, pair.hook))
     }
 
     fun credentials(app: String): List<CredentialRow> {
@@ -552,30 +750,28 @@ class PickupDb(private val ctx: Context) : SQLiteOpenHelper(ctx, NAME, null, VER
     }
 
     /** Re-point rows from [fromUid] to [toUid], then drop the old account row. */
-    fun mergeAccount(app: String, fromUid: String, toUid: String) {
-        if (fromUid == toUid) return
-        val db = writableDatabase
-        db.beginTransaction()
-        try {
-            db.execSQL("UPDATE parcels SET account_uid = ? WHERE app = ? AND account_uid = ?", arrayOf(toUid, app, fromUid))
-            db.execSQL("DELETE FROM accounts WHERE app = ? AND uid = ?", arrayOf(app, fromUid))
-            try {
-                db.execSQL("UPDATE credentials SET uid = ? WHERE app = ? AND uid = ?", arrayOf(toUid, app, fromUid))
-            } catch (_: Throwable) {
-            }
-            db.setTransactionSuccessful()
-        } finally {
-            db.endTransaction()
-        }
+    fun mergeAccount(app: String, fromUid: String, toUid: String) = write { db ->
+        val target = AccountDirectory.resolve(db, app, toUid)
+        AccountDirectory.move(db, app, fromUid, target)
+        foldDuplicateShipments(db)
     }
 
     fun upsertParcels(parcels: List<Parcel>): Int {
         if (parcels.isEmpty()) return 0
         val db = writableDatabase
+        val changes = linkedSetOf<String>()
         db.beginTransaction()
         try {
-            for (p in parcels) {
-                val normUid = if (p.app == "cainiao" && p.accountUid.startsWith("cn:")) p.accountUid.removePrefix("cn:") else p.accountUid
+            val touched = mutableSetOf<String>()
+            for (incoming in parcels) {
+                val accepted = CainiaoFacts.accepted(PddFacts.normalize(incoming), System.currentTimeMillis()) ?: continue
+                val p = accepted.copy(
+                    trackingNo = ParcelFields.tracking(accepted.trackingNo).ifEmpty { accepted.trackingNo.trim().uppercase() },
+                    purchase = if (accepted.purchase.isEmpty) Purchase.fromRaw(accepted.raw) else accepted.purchase,
+                )
+                val normUid = AccountDirectory.resolve(db, p.app, p.accountUid)
+                val shipment = ParcelFields.tracking(p.trackingNo).ifEmpty { p.key }
+                touched += p.app
                 val incStation = p.stationName.ifEmpty { if (isStationLikeName(p.carrier)) p.carrier else "" }
                 val incCarrier = if (isStationLikeName(p.carrier)) "" else p.carrier
                 val normCode = normalizeCode(p.pickupCode)
@@ -628,8 +824,7 @@ class PickupDb(private val ctx: Context) : SQLiteOpenHelper(ctx, NAME, null, VER
                     }
                     if (seenKeys.add(row.key)) matches.add(row)
                 }
-                val cols = "pkey, app, account_uid, account_label, pickup_code, barcode, code_type, " +
-                    "station, address, carrier, tracking_no, phone_tail, shelf, status, updated_at, raw"
+                val cols = COLUMNS
                 if (p.trackingNo.isNotEmpty()) {
                     db.rawQuery(
                         "SELECT $cols FROM parcels WHERE pkey = ? OR (app = ? AND account_uid = ? AND tracking_no = ? COLLATE NOCASE)",
@@ -637,8 +832,8 @@ class PickupDb(private val ctx: Context) : SQLiteOpenHelper(ctx, NAME, null, VER
                     ).use { c -> while (c.moveToNext()) addMatch(readParcel(c)) }
                 } else {
                     db.rawQuery(
-                        "SELECT $cols FROM parcels WHERE pkey = ?",
-                        arrayOf(p.key),
+                        "SELECT $cols FROM parcels WHERE pkey = ? OR pkey = ?",
+                        arrayOf(p.key, "${p.key}|${p.app}|$normUid|$normCode|$incStation|${p.phoneTail}"),
                     ).use { c -> while (c.moveToNext()) addMatch(readParcel(c)) }
                 }
                 if (normCode.isNotEmpty()) {
@@ -682,10 +877,16 @@ class PickupDb(private val ctx: Context) : SQLiteOpenHelper(ctx, NAME, null, VER
                     var curRaw = primary.raw
                     var curTs = primary.updatedAt
                     var curLabel = primary.accountLabel
+                    var goods = primary.purchase
+                    var note = primary.note
+                    var cover = primary.coverId
 
                     // Fold any extra duplicate rows before applying the incoming update.
                     for (i in 1 until matches.size) {
                         val dup = matches[i]
+                        goods = goods.fill(dup.purchase)
+                        if (note.isEmpty()) note = dup.note
+                        if (cover.isEmpty()) cover = dup.coverId
                         if (curTrack.isEmpty()) curTrack = dup.trackingNo
                         if (curCode.isEmpty()) curCode = dup.pickupCode
                         if (curBarcode.isEmpty()) curBarcode = dup.barcode
@@ -701,7 +902,12 @@ class PickupDb(private val ctx: Context) : SQLiteOpenHelper(ctx, NAME, null, VER
                         if (curLabel.isEmpty()) curLabel = dup.accountLabel
                     }
 
-                    val mergedStatus = mergeAuthoritativeStatus(curStatus, effectiveIncStatus, curRaw, p.raw)
+                    val mergedStatus = when {
+                        curStatus == "已取件" -> curStatus
+                        p.app == Apps.PDD && StationMatch.tentative(p) && curCode.isNotEmpty() &&
+                            ParcelFields.awaitingPickup(curStatus) -> curStatus
+                        else -> mergeAuthoritativeStatus(curStatus, effectiveIncStatus, curRaw, p.raw)
+                    }
                     val mergedRaw = pickRicherRaw(curRaw, p.raw)
                     val mergedRank = statusRank(mergedStatus, mergedRaw)
                     val nextTrack = p.trackingNo.ifEmpty { curTrack }
@@ -711,6 +917,7 @@ class PickupDb(private val ctx: Context) : SQLiteOpenHelper(ctx, NAME, null, VER
                         continue
                     }
                     val stale = p.updatedAt < curTs
+                    goods = if (stale) goods.fill(p.purchase) else p.purchase.fill(goods)
                     val keepCode = p.pickupCode.isEmpty() || stale && curCode.isNotEmpty()
                     val nextCode = if (keepCode) curCode else p.pickupCode
                     val nextBarcode = when {
@@ -725,7 +932,7 @@ class PickupDb(private val ctx: Context) : SQLiteOpenHelper(ctx, NAME, null, VER
                     val nextPhone = p.phoneTail.ifEmpty { curPhone }
                     val nextShelf = p.shelf.ifEmpty { curShelf }
                     val nextLabel = p.accountLabel.ifEmpty { curLabel }
-                    val fieldsChanged = matches.size > 1 ||
+                    val fieldsChanged = matches.size > 1 || goods != primary.purchase ||
                         nextTrack != primary.trackingNo ||
                         nextCode != primary.pickupCode ||
                         nextBarcode != primary.barcode ||
@@ -739,13 +946,18 @@ class PickupDb(private val ctx: Context) : SQLiteOpenHelper(ctx, NAME, null, VER
                         mergedStatus != primary.status
                     // If a tracking-less cabinet echo matches an already-complete row with zero new info,
                     // keep the original updated_at so old picked-up parcels don't jump to the top.
-                    val nextTs = if (!fieldsChanged && p.trackingNo.isEmpty() && primary.trackingNo.isNotEmpty()) {
+                    val nextTs = if ((!fieldsChanged && (p.trackingNo.isEmpty() && primary.trackingNo.isNotEmpty() ||
+                            ParcelTime.eventTimeMs(p.raw) == 0L)) ||
+                            (mergedRank == 3 && curStatus == "已取件")) {
                         curTs
                     } else {
                         maxOf(p.updatedAt, curTs)
                     }
                     if (fieldsChanged || nextTs != curTs || mergedRaw != primary.raw) {
                         val cv = ContentValues().apply {
+                            put("purchase", goods.encode())
+                            put("note", note)
+                            put("cover_id", cover)
                             put("tracking_no", nextTrack)
                             put("pickup_code", nextCode)
                             put("barcode", nextBarcode)
@@ -761,11 +973,13 @@ class PickupDb(private val ctx: Context) : SQLiteOpenHelper(ctx, NAME, null, VER
                             put("updated_at", nextTs)
                         }
                         db.update("parcels", cv, "pkey = ?", arrayOf(keepKey))
+                        changes += shipment
                     }
                     for (i in 1 until matches.size) {
                         db.delete("parcels", "pkey = ?", arrayOf(matches[i].key))
                     }
-                    if (mergedRank == 3 && nextTrack.isNotEmpty()) {
+                    if (mergedRank == 3 && nextTrack.isNotEmpty() &&
+                        !StationMatch.tentative(p.copy(status = mergedStatus, pickupCode = nextCode, raw = mergedRaw))) {
                         propagatePickedAcrossAppsInternal(db, nextTrack, mergedStatus.ifEmpty { "已签收" })
                     }
                     reconcileScreenRows(db, keepKey, p.app)
@@ -773,6 +987,7 @@ class PickupDb(private val ctx: Context) : SQLiteOpenHelper(ctx, NAME, null, VER
                 }
                 val cleanStatus = sanitizeNumericStatus(effectiveIncStatus, p.raw)
                 val cv = ContentValues().apply {
+                    put("purchase", p.purchase.encode())
                     put("pkey", insertKey)
                     put("app", p.app)
                     put("account_uid", normUid)
@@ -790,17 +1005,23 @@ class PickupDb(private val ctx: Context) : SQLiteOpenHelper(ctx, NAME, null, VER
                     put("updated_at", p.updatedAt)
                     put("raw", p.raw)
                 }
-                db.insertWithOnConflict("parcels", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
-                if (incIsPicked && p.trackingNo.isNotEmpty()) {
+                db.insertOrThrow("parcels", null, cv)
+                changes += shipment
+                if (incIsPicked && p.trackingNo.isNotEmpty() && !StationMatch.tentative(p)) {
                     propagatePickedAcrossAppsInternal(db, p.trackingNo, cleanStatus.ifEmpty { "已签收" })
                 }
                 reconcileScreenRows(db, insertKey, p.app)
             }
+            for (app in touched) {
+                if (AccountDirectory.reconcile(db, app)) foldDuplicateShipments(db)
+            }
+            if (Apps.CAINIAO in touched) CainiaoViews.discover(db) { loadAllForMatch(db) }
+            if (Apps.PDD in touched || Apps.CAINIAO in touched) linkStationRows(db, System.currentTimeMillis())
             db.setTransactionSuccessful()
         } finally {
             db.endTransaction()
         }
-        return parcels.size
+        return changes.size
     }
 
     private fun sanitizeNumericStatus(status: String, raw: String): String {
@@ -862,8 +1083,7 @@ class PickupDb(private val ctx: Context) : SQLiteOpenHelper(ctx, NAME, null, VER
     /** Transfer missing fields before removing a matched OCR row in the same transaction. */
     private fun reconcileScreenRows(db: SQLiteDatabase, keepKey: String, app: String) {
         if (app == Apps.SCREEN) return
-        val cols = "pkey, app, account_uid, account_label, pickup_code, barcode, code_type, " +
-            "station, address, carrier, tracking_no, phone_tail, shelf, status, updated_at, raw"
+        val cols = COLUMNS
         val screens = db.rawQuery("SELECT $cols FROM parcels WHERE app = 'screen'", null).use { c ->
             buildList { while (c.moveToNext()) add(readParcel(c)) }
         }
@@ -873,6 +1093,8 @@ class PickupDb(private val ctx: Context) : SQLiteOpenHelper(ctx, NAME, null, VER
         }
         val matched = ParcelFields.matchingParcel(screens, auth) ?: return
         val cv = ContentValues()
+        if (auth.note.isEmpty() && matched.note.isNotEmpty()) cv.put("note", matched.note)
+        if (auth.coverId.isEmpty() && matched.coverId.isNotEmpty()) cv.put("cover_id", matched.coverId)
         if (auth.pickupCode.isEmpty() && matched.pickupCode.isNotEmpty()) cv.put("pickup_code", matched.pickupCode)
         if (auth.trackingNo.isEmpty() && matched.trackingNo.isNotEmpty()) cv.put("tracking_no", matched.trackingNo)
         if (auth.stationName.isEmpty() && matched.stationName.isNotEmpty()) cv.put("station", matched.stationName)
@@ -1037,12 +1259,14 @@ class PickupDb(private val ctx: Context) : SQLiteOpenHelper(ctx, NAME, null, VER
         status = it.getString(13),
         updatedAt = it.getLong(14),
         raw = it.getString(15),
+        purchase = Purchase.decode(it.getString(16)),
+        note = it.getString(17),
+        coverId = it.getString(18),
     )
 
     private fun loadAllForMatch(db: SQLiteDatabase): List<Parcel> {
         val out = ArrayList<Parcel>()
-        val cols = "pkey, app, account_uid, account_label, pickup_code, barcode, code_type, " +
-            "station, address, carrier, tracking_no, phone_tail, shelf, status, updated_at, raw"
+        val cols = COLUMNS
         db.rawQuery("SELECT $cols FROM parcels ORDER BY updated_at DESC", null).use { it ->
             while (it.moveToNext()) out.add(readParcel(it))
         }
@@ -1122,10 +1346,11 @@ class PickupDb(private val ctx: Context) : SQLiteOpenHelper(ctx, NAME, null, VER
             val rank = statusRank(p.status, p.raw)
             val isPicked = rank == 3
             val isReady = !isPicked && (rank == 2 || p.pickupCode.isNotEmpty())
-            val eventTs = ParcelTime.eventTimeMs(p.raw, p.key, fallbackTs = p.updatedAt)
+            val eventTs = ParcelTime.retentionTime(p)
             val expiredPicked = isPicked && ParcelTime.isOlderThan(eventTs, ParcelTime.PICKED_RETENTION_MS, now)
             val expiredOld = !isReady && ParcelTime.isOlderThan(eventTs, ParcelTime.MAX_AGE_MS, now)
-            if (expiredPicked || expiredOld) {
+            if (expiredPicked || expiredOld ||
+                (p.app == Apps.CAINIAO && ParcelTime.shouldSkipIncoming(p, isPicked, isReady, now))) {
                 db.delete("parcels", "pkey = ?", arrayOf(p.key))
                 recordDismissedInternal(db, p.key, p.app, p.trackingNo, p.pickupCode, now)
                 removed++
@@ -1222,14 +1447,15 @@ class PickupDb(private val ctx: Context) : SQLiteOpenHelper(ctx, NAME, null, VER
     private fun isPickedElsewhereInternal(db: SQLiteDatabase, trackingNo: String): Boolean {
         val tn = trackingNo.trim()
         if (tn.isEmpty()) return false
-        val cols = "status, raw"
+        val cols = COLUMNS
         return db.rawQuery(
             "SELECT $cols FROM parcels WHERE tracking_no = ? COLLATE NOCASE",
             arrayOf(tn),
         ).use { c ->
             var picked = false
             while (c.moveToNext()) {
-                if (statusRank(c.getString(0), c.getString(1)) == 3) {
+                val row = readParcel(c)
+                if (statusRank(row.status, row.raw) == 3 && !StationMatch.tentative(row)) {
                     picked = true
                     break
                 }
@@ -1383,8 +1609,7 @@ class PickupDb(private val ctx: Context) : SQLiteOpenHelper(ctx, NAME, null, VER
     }
 
     fun parcels(accountUid: String? = null): List<Parcel> {
-        val cols = "pkey, app, account_uid, account_label, pickup_code, barcode, code_type, " +
-            "station, address, carrier, tracking_no, phone_tail, shelf, status, updated_at, raw"
+        val cols = COLUMNS
         val c = if (accountUid == null) {
             readableDatabase.rawQuery("SELECT $cols FROM parcels ORDER BY updated_at DESC", null)
         } else {
@@ -1396,26 +1621,7 @@ class PickupDb(private val ctx: Context) : SQLiteOpenHelper(ctx, NAME, null, VER
         val out = ArrayList<Parcel>(c.count.coerceAtLeast(0))
         c.use {
             while (it.moveToNext()) {
-                out.add(
-                    Parcel(
-                        key = it.getString(0),
-                        app = it.getString(1),
-                        accountUid = it.getString(2),
-                        accountLabel = it.getString(3),
-                        pickupCode = it.getString(4),
-                        barcode = it.getString(5),
-                        codeType = it.getString(6),
-                        stationName = it.getString(7),
-                        stationAddress = it.getString(8),
-                        carrier = it.getString(9),
-                        trackingNo = it.getString(10),
-                        phoneTail = it.getString(11),
-                        shelf = it.getString(12),
-                        status = it.getString(13),
-                        updatedAt = it.getLong(14),
-                        raw = it.getString(15),
-                    )
-                )
+                out.add(readParcel(it))
             }
         }
         return out
@@ -1527,6 +1733,7 @@ class PickupDb(private val ctx: Context) : SQLiteOpenHelper(ctx, NAME, null, VER
         val db = writableDatabase
         db.beginTransaction()
         try {
+            db.delete("account_aliases", "app=? AND (alias=? OR canonical=?)", arrayOf(app, uid, uid))
             db.delete("parcels", "app = ? AND account_uid = ?", arrayOf(app, uid))
             db.delete("accounts", "app = ? AND uid = ?", arrayOf(app, uid))
             if (app == Apps.CAINIAO && uid.removePrefix("cn:") != "web") {
@@ -1553,6 +1760,8 @@ class PickupDb(private val ctx: Context) : SQLiteOpenHelper(ctx, NAME, null, VER
         try {
             db.delete("parcels", null, null)
             db.delete("accounts", null, null)
+            db.delete("account_aliases", null, null)
+            db.delete("parcel_covers", null, null)
             clearCainiaoCodes(db)
             try {
                 db.delete("credentials", null, null)
@@ -1576,14 +1785,14 @@ class PickupDb(private val ctx: Context) : SQLiteOpenHelper(ctx, NAME, null, VER
 
     companion object {
         const val NAME = "pickup.db"
-        const val VERSION = 11
+        const val VERSION = 14
+        private const val COLUMNS = "pkey, app, account_uid, account_label, pickup_code, barcode, code_type, " +
+            "station, address, carrier, tracking_no, phone_tail, shelf, status, updated_at, raw, purchase, note, cover_id"
         private const val CODE_TOMBSTONE_MS = 14L * ParcelTime.DAY_MS
 
         @Volatile
         private var inst: PickupDb? = null
 
-        @Volatile
-        private var legacyMerged: Boolean = false
 
         fun get(ctx: Context): PickupDb {
             inst?.let { return it }

@@ -40,7 +40,10 @@ class PickupModule : XposedModule() {
             installContextHook(cl)
             when (app) {
                 Apps.PDD -> PddHooks.install(this, cl)
-                Apps.CAINIAO -> CainiaoHooks.install(this, cl)
+                Apps.CAINIAO -> {
+                    StoreClient.addAppReadyListener { context -> com.crola.pickup.core.CainiaoImportUi.attach(context) }
+                    CainiaoHooks.install(this, cl)
+                }
             }
             log(Log.INFO, TAG, "hooks installed for ${param.packageName}")
         } catch (t: Throwable) {

@@ -69,6 +69,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.crola.pickup.model.Apps
 import com.crola.pickup.model.Parcel
+import com.crola.pickup.service.TaobaoParcels
 import com.crola.pickup.ui.ParcelUi
 import com.crola.pickup.ui.accountTitle
 import com.crola.pickup.ui.appColor
@@ -101,9 +102,11 @@ private val StripShape = RoundedCornerShape(14.dp)
 @Composable
 fun DetailScreen(
     item: ParcelUi,
+    sourceRows: List<Parcel>,
     onBack: () -> Unit,
     onTogglePickedUp: () -> Unit,
     onDelete: (() -> Unit)? = null,
+    onChanged: suspend () -> Unit = {},
 ) {
     val parcel = item.parcel
     val c = Tokens.colors
@@ -187,6 +190,8 @@ fun DetailScreen(
                     struck = item.isPickedUp,
                     state = item.state,
                 )
+                val lookup = TaobaoParcels.target(parcel, sourceRows, System.currentTimeMillis())
+                StationLookup(lookup, onChanged)
                 if (parcel.stationAddress.isNotEmpty() || parcel.shelf.isNotEmpty()) {
                     Spacer(Modifier.height(12.dp))
                     Row(verticalAlignment = Alignment.CenterVertically) {
@@ -237,6 +242,9 @@ fun DetailScreen(
                     toast(context, if (item.isPickedUp) "已恢复为待取件" else "已标记为已取件")
                 },
             )
+
+            Spacer(Modifier.height(14.dp))
+            ParcelExtras(parcel, onChanged)
 
             // ── Optional per-parcel barcode (collapsed by default unless PDD scan_code) ──
             val barcodeText = item.outboundBarcode

@@ -63,7 +63,8 @@ fun Parcel.matchesQuery(q: String): Boolean {
     if (needle.isEmpty()) return true
     return sequenceOf(
         pickupCode, stationName, stationAddress, carrier, trackingNo,
-        phoneTail, shelf, status, accountLabel, accountUid, appLabel(app),
+        phoneTail, shelf, status, accountLabel, accountUid, appLabel(app), note, purchase.label(app),
+        purchase.items.joinToString(" ") { "${it.name} ${it.spec}" },
     ).any { it.lowercase().contains(needle) }
 }
 
@@ -180,7 +181,7 @@ fun Parcel.isPickedUp(): Boolean {
 enum class ParcelState { READY, TRANSIT, PICKED }
 
 private val READY_STATUS_WORDS = listOf(
-    "待取件", "待领取", "已到站", "到达驿站", "已入柜", "在柜", "待取", "已到达", "到站",
+    "已送达", "待取件", "待领取", "已到站", "到达驿站", "已入柜", "在柜", "待取", "已到达", "到站",
 )
 
 private val TRANSIT_STATUS_WORDS = listOf(
@@ -222,7 +223,7 @@ fun Parcel.displayStatus(computedState: ParcelState = state()): String {
     val s = status.trim()
     return when (computedState) {
         ParcelState.PICKED -> if (s.isEmpty()) "已取件" else when (s.uppercase()) {
-            "SIGN", "SIGNED" -> "已签收"
+            "SIGN", "SIGNED", "STA_SIGN", "SH_SIGN", "SIGN_SUCCESS", "DELIVERED" -> "已签收"
             "PICKED", "PICKED_UP", "COLLECTED" -> "已取件"
             else -> s
         }
@@ -279,6 +280,8 @@ fun Parcel.toUi(): ParcelUi {
         append(status).append('\n')
         append(accountLabel).append('\n')
         append(accountUid).append('\n')
+        append(note).append('\n').append(purchase.label(app)).append('\n')
+        purchase.items.forEach { append(it.name).append('\n').append(it.spec).append('\n') }
         append(appLbl)
     }.lowercase()
     return ParcelUi(

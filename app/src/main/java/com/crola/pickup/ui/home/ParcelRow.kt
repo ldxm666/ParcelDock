@@ -15,14 +15,12 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
@@ -30,8 +28,8 @@ import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.crola.pickup.ui.ParcelUi
-import com.crola.pickup.ui.appColor
 import com.crola.pickup.ui.components.CodePlate
+import com.crola.pickup.ui.components.ParcelCover
 import com.crola.pickup.ui.components.StatusPill
 import com.crola.pickup.ui.components.deferredScale
 import com.crola.pickup.ui.components.rememberPressScaleState
@@ -78,50 +76,41 @@ fun ParcelRow(
                 .padding(horizontal = Space.xl, vertical = 11.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            CodePlate(
-                code = parcel.pickupCode,
-                modifier = Modifier.size(100.dp, 52.dp),
-                struck = item.isPickedUp,
-                state = item.state,
-                plateWidthDp = 100f,
-            )
+            ParcelCover(parcel, Modifier.size(76.dp))
             Spacer(Modifier.width(12.dp))
+            val product = parcel.purchase.items.firstOrNull()?.name.orEmpty()
+            val title = parcel.note.ifBlank { product }.ifBlank { item.placeLine }
             Column(Modifier.weight(1f)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(
-                        text = item.placeLine,
-                        style = Type.bodyStrong,
-                        color = c.ink,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f),
-                    )
-                    Spacer(Modifier.width(8.dp))
+                    Text(title, style = Type.bodyStrong, color = c.ink, maxLines = 1,
+                        overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                    Spacer(Modifier.width(6.dp))
                     StatusPill(state = item.state, label = item.displayStatus)
                 }
+                Spacer(Modifier.height(3.dp))
+                val secondary = when {
+                    title != item.placeLine && parcel.note.isNotBlank() && product.isNotBlank() -> "$product · ${item.placeLine}"
+                    title != item.placeLine -> item.placeLine
+                    else -> item.metaLine
+                }
+                Text(secondary, style = Type.meta, color = c.inkSoft, maxLines = 1,
+                    overflow = TextOverflow.Ellipsis)
                 Spacer(Modifier.height(6.dp))
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Box(Modifier.size(5.dp).clip(CircleShape).background(appColor(parcel.app, c)))
-                    Spacer(Modifier.width(5.dp))
-                    Text(
-                        text = item.metaLine,
-                        style = Type.caption,
-                        color = c.inkSoft,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f),
-                    )
-                    if (parcel.shelf.isNotEmpty()) {
+                    if (parcel.pickupCode.isNotEmpty()) {
+                        CodePlate(parcel.pickupCode, Modifier.size(112.dp, 33.dp), struck = item.isPickedUp,
+                            state = item.state, plateWidthDp = 112f)
+                        Spacer(Modifier.width(8.dp))
+                        Text(parcel.shelf.ifBlank { if (title != item.placeLine) item.metaLine else "" },
+                            style = Type.caption, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                            color = c.inkSoft, modifier = Modifier.weight(1f))
+                    } else {
+                        Text(if (title == item.placeLine) item.appLabel else item.metaLine,
+                            style = Type.caption, color = c.inkSoft, maxLines = 1,
+                            overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
                         Spacer(Modifier.width(6.dp))
-                        Text(parcel.shelf, style = Type.monoSmall, color = c.inkSoft, maxLines = 1)
+                        Text(item.formattedTime, style = Type.monoSmall, color = c.inkFaint, maxLines = 1)
                     }
-                    Spacer(Modifier.width(6.dp))
-                    Text(
-                        text = item.formattedTime,
-                        style = Type.monoSmall,
-                        color = c.inkFaint,
-                        maxLines = 1,
-                    )
                 }
             }
         }

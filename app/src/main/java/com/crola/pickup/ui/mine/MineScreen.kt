@@ -47,6 +47,8 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import com.crola.pickup.service.ParcelImport
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.collectAsState
@@ -79,6 +81,7 @@ import com.crola.pickup.BuildConfig
 import com.crola.pickup.R
 import com.crola.pickup.capture.FloatingCaptureController
 import com.crola.pickup.live.LiveActivityManager
+import com.crola.pickup.model.Apps
 import com.crola.pickup.store.AccountRow
 import com.crola.pickup.store.CredentialRow
 import com.crola.pickup.ui.PickupController
@@ -130,6 +133,13 @@ fun MineScreen(
     val floatingRunning by FloatingCaptureController.running.collectAsState()
     val floatingSummary by FloatingCaptureController.lastSummary.collectAsState()
     var hasOverlayPerm by remember { mutableStateOf(FloatingCaptureController.hasOverlayPermission(appCtx)) }
+
+    val hasCainiao = remember(context) { context.packageManager.getLaunchIntentForPackage(Apps.PKG_CAINIAO) != null }
+    val hasTaobao = remember(context) { context.packageManager.getLaunchIntentForPackage(Apps.PKG_TAOBAO) != null }
+    var importEnabled by remember { mutableStateOf(ParcelImport.enabled(appCtx)) }
+    var confirmImport by remember { mutableStateOf(false) }
+    var testingImport by remember { mutableStateOf(false) }
+    var importResult by remember { mutableStateOf("") }
 
     var pendingDelete by remember { mutableStateOf<AccountRow?>(null) }
     var confirmClear by remember { mutableStateOf(false) }
@@ -320,6 +330,47 @@ fun MineScreen(
                 }
             }
 
+            item(key = "cainiao-import", contentType = "card") {
+                Column(
+                    Modifier.fillMaxWidth().padding(horizontal = Space.xl).padding(top = 8.dp)
+                        .clip(CardShape).background(c.surface).border(1.dp, c.hairline, CardShape)
+                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                ) {
+                    Text("拼多多缺码补查", style = Type.bodyStrong, color = c.ink)
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        when {
+                            !hasCainiao && hasTaobao -> "先用内置账号查码，缺码时可从包裹详情打开淘宝「菜鸟包裹」。"
+                            !hasCainiao -> "使用内置菜鸟账号查码。若平台未返回取件码，可在详情粘贴取件通知。"
+                            !importEnabled -> "优先用内置账号查询。可允许将待取且缺码的运单加入菜鸟。"
+                            !config.autoFetch -> "自动加入已暂停，请先开启自动同步。"
+                            else -> "自动加入已开启。在取件首页停留时，仍缺码的待取件会打开菜鸟补查。"
+                        },
+                        style = Type.caption, color = c.inkSoft,
+                    )
+                    if (hasCainiao) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            TextButton(onClick = {
+                                if (importEnabled) {
+                                    ParcelImport.setEnabled(appCtx, false)
+                                    importEnabled = false
+                                } else confirmImport = true
+                            }) { Text(if (importEnabled) "关闭自动加入" else "开启自动加入", color = c.accent) }
+                            TextButton(enabled = !testingImport, onClick = {
+                                testingImport = true
+                                importResult = ""
+                                scope.launch {
+                                    importResult = if (ParcelImport.probe(appCtx)) "菜鸟模块已连接"
+                                        else "请重新打开菜鸟，确认模块已启用后再检测"
+                                    testingImport = false
+                                }
+                            }) { Text(if (testingImport) "检测中…" else "检测连接", color = c.inkSoft) }
+                        }
+                        if (importResult.isNotEmpty()) Text(importResult, style = Type.caption, color = c.inkSoft)
+                    }
+                }
+            }
+
             // ── 2. 账号管理 + 登录入口 (合并为一张简约卡片) ───────────────────────────
             item(key = "accounts-head", contentType = "section") {
                 SectionHeader("账号") { Text("${accounts.size} 个", style = Type.monoSmall, color = c.inkFaint) }
@@ -350,22 +401,36 @@ fun MineScreen(
                     accounts.forEach { account ->
                         CardDivider()
                         val credential = credentialByUid[credentialKey(account.app, account.uid)]
+                        val pair = controller.cainiaoViews.firstOrNull { account.app == Apps.CAINIAO && it.web == account.uid }
                         AccountRowItem(
                             dotColor = appColor(account.app, c),
                             title = accountTitle(account),
                             subtitle = buildString {
                                 append(appLabel(account.app))
-                                if (account.phone.isNotEmpty()) append(" · ").append(maskPhone(account.phone))
+                                if (pair?.joined == true) append(" · 内置登录 + Hook")
+                                else if (account.phone.isNotEmpty()) append(" · ").append(maskPhone(account.phone))
                                 append(" · ").append(account.parcelCount).append(" 件")
                             },
-                            selected = selectedUid == account.uid,
+                            selected = selectedUid == account.selectionKey,
                             badge = credentialBadge(credential),
                             onClick = {
                                 haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                onSwitchToPickup(account.uid)
+                                onSwitchToPickup(account.selectionKey)
                             },
                             trailing = {
-                                DeleteGlyphButton { pendingDelete = account }
+                                if (pair != null) {
+                                    Text(
+                                        if (pair.joined) "分开显示" else "合并显示",
+                                        style = Type.caption, color = c.accent,
+                                        modifier = Modifier.clip(LoginChipShape).clickable {
+                                            scope.launch {
+                                                controller.setJoined(pair, !pair.joined)
+                                                toast(if (pair.joined) "已分开显示，两路登录均保留" else "已合并显示，两路登录均保留")
+                                            }
+                                        }.padding(horizontal = 8.dp, vertical = 12.dp),
+                                    )
+                                }
+                                if (pair?.joined != true) DeleteGlyphButton { pendingDelete = account }
                                 Icon(PickupIcons.ChevronRight, null, tint = c.inkFaint, modifier = Modifier.size(16.dp))
                             },
                         )
@@ -482,14 +547,17 @@ fun MineScreen(
                     ) {
                         Column(Modifier.weight(1f)) {
                             Text("自动同步", style = Type.bodyStrong, color = c.ink)
-                            Text("按登录态拉取 · 默认排除 30 天前记录", style = Type.caption, color = c.inkFaint)
+                            Text("自动用内置菜鸟账号补取件码", style = Type.caption, color = c.inkFaint)
                         }
                         Spacer(Modifier.width(10.dp))
                         MinimalSwitch(
                             checked = config.autoFetch,
                             onCheckedChange = { on ->
                                 haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                scope.launch { controller.setAutoFetch(on) }
+                                scope.launch {
+                                    controller.setAutoFetch(on)
+                                    if (on) com.crola.pickup.service.AutoFetch.requestStationSync(appCtx)
+                                }
                             },
                         )
                     }
@@ -538,6 +606,20 @@ fun MineScreen(
                 )
             }
         }
+    }
+
+    if (confirmImport) {
+        ConfirmDialog(
+            title = "开启自动加入菜鸟",
+            message = "开启自动同步后，在取件首页停留时，助手可能打开菜鸟，搜索并将本机拼多多明确待取、仍缺码的运单保存到菜鸟当前登录账号。每个运单每天最多自动尝试一次。可随时关闭，无需无障碍权限。",
+            confirmLabel = "允许加入",
+            onDismiss = { confirmImport = false },
+            onConfirm = {
+                ParcelImport.setEnabled(appCtx, true)
+                importEnabled = true
+                confirmImport = false
+            },
+        )
     }
 
     pendingDelete?.let { account ->

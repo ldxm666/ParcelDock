@@ -12,8 +12,8 @@ android {
         applicationId = "io.github.ldxm666.parceldock"
         minSdk = 28
         targetSdk = 35
-        versionCode = 10004
-        versionName = "1.0.4"
+        versionCode = 10011
+        versionName = "1.0.5"
         // Match existing arm64-v8a jniLibs and drop ~29 MB of unused x86/x86_64/32-bit ML Kit libs.
         ndk {
             abiFilters += listOf("arm64-v8a")
@@ -53,6 +53,10 @@ android {
         jvmTarget = "17"
     }
 
+    testOptions {
+        unitTests.isIncludeAndroidResources = true
+    }
+
     packaging {
         resources {
             excludes += setOf("META-INF/*.kotlin_module")
@@ -89,5 +93,13 @@ dependencies {
     implementation("com.google.zxing:core:3.5.3")
 
     testImplementation("junit:junit:4.13.2")
+    testImplementation("org.robolectric:robolectric:4.14.1")
+    testImplementation("androidx.compose.ui:ui-test-junit4:1.7.6")
     testImplementation("org.json:json:20240303")
+}
+
+tasks.withType<Test>().configureEach {
+    // Each Android fixture owns its application and SQLite singleton.
+    forkEvery = 1
+    systemProperty("robolectric.dependency.repo.url", "https://repo.maven.apache.org/maven2")
 }

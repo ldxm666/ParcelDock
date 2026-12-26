@@ -190,7 +190,7 @@ fun HomeScreen(
             val transit = ArrayList<ParcelUi>()
             val picked = ArrayList<ParcelUi>()
             for (ui in source) {
-                if ((selectedUid == null || ui.accountUid == selectedUid) && ui.matchesLowerNeedle(normalizedLower)) {
+                if ((selectedUid == null || "${ui.parcel.app}|${ui.accountUid}" == selectedUid) && ui.matchesLowerNeedle(normalizedLower)) {
                     when (ui.state) {
                         ParcelState.READY -> ready.add(ui)
                         ParcelState.TRANSIT -> transit.add(ui)
@@ -217,7 +217,7 @@ fun HomeScreen(
         if (normalized.isEmpty()) accounts else accounts.filter { it.matchesQuery(normalized) }
     }
     val viewCodeCount = readyParcels.size
-    val selectedAccount = remember(accounts, selectedUid) { accounts.firstOrNull { it.uid == selectedUid } }
+    val selectedAccount = remember(accounts, selectedUid) { accounts.firstOrNull { it.selectionKey == selectedUid } }
 
     // Keep the outbound barcode channel aligned when the user switches to a Cainiao or PDD account.
     LaunchedEffect(selectedAccount?.app, selectedUid) {
@@ -577,9 +577,9 @@ private fun AccountRail(
             CompactAccountChip(
                 title = accountTitle(a),
                 count = a.parcelCount,
-                selected = selectedUid == a.uid,
+                selected = selectedUid == a.selectionKey,
                 dot = appColor(a.app, c),
-                onClick = { onSelect(a.uid) },
+                onClick = { onSelect(a.selectionKey) },
             )
         }
     }

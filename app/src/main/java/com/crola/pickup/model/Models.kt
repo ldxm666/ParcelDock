@@ -25,6 +25,10 @@ data class Parcel(
     val status: String = "",
     val updatedAt: Long = 0L,
     val raw: String = "",
+    val purchase: Purchase = Purchase(),
+    // Local only. These fields are never accepted over IPC.
+    val note: String = "",
+    val coverId: String = "",
 ) {
     fun toJson(): JSONObject = JSONObject().apply {
         put("key", key)
@@ -43,6 +47,7 @@ data class Parcel(
         put("status", status)
         put("updatedAt", updatedAt)
         put("raw", raw)
+        if (!purchase.isEmpty) put("purchase", purchase.encode())
     }
 
     companion object {
@@ -63,6 +68,7 @@ data class Parcel(
             status = o.optString("status"),
             updatedAt = o.optLong("updatedAt"),
             raw = o.optString("raw"),
+            purchase = Purchase.decode(o.optString("purchase")),
         )
     }
 }
@@ -186,6 +192,7 @@ object Apps {
 
     const val PKG_PDD = "com.xunmeng.pinduoduo"
     const val PKG_CAINIAO = "com.cainiao.wireless"
+    const val PKG_TAOBAO = "com.taobao.taobao"
     const val PKG_JD = "com.jd.jdlogistic"
     const val PKG_DOUYIN = "com.ss.android.ugc.livelite"
 

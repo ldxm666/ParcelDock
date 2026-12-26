@@ -182,6 +182,8 @@ object JsonScan {
             }
             val ctxText = path.joinToString(" ") { it.lowercase() }
 
+            if (app == "cainiao" && path.any { norm(it) in setOf("history", "historylist", "historypackages",
+                    "historypackagelist", "signedhistory", "deletedpackages", "searchhistory") }) return
             collectAccount(map, path, ctxText)
             collectParcel(map, ctxText, obj, parentStation, parentAddr)
 
@@ -204,7 +206,7 @@ object JsonScan {
             while (it.hasNext()) {
                 val k = it.next()
                 val nk = norm(k)
-                if (skipCabinetChild && nk in setOf("cabinetinfo", "packagestation", "feature", "featureobj")) continue
+                if (skipCabinetChild && nk in setOf("cabinetinfo", "packagestation", "feature", "featureobj", "packageutargs", "packagejumpparams")) continue
                 if (skipOrderHintChild && nk in setOf("expresshint", "extrainfo", "orderbuttons")) continue
                 when (val v = obj.opt(k)) {
                     is JSONObject -> walk(v, path + k, childStation, childAddr)
@@ -436,7 +438,11 @@ object JsonScan {
             }
             // Extract latest trace statusTag / info when present (e.g. PDD /api/express/shipping/track).
             val tracesArr = map["traces"] as? JSONArray
-            val latestTrace = tracesArr?.optJSONObject(0)
+            val pddEvent = if (app == "pdd") PddFacts.latest(tracesArr) else null
+            val latestTrace = pddEvent?.row ?: tracesArr?.optJSONObject(0)
+            if (pddEvent?.status == "已取件" || pddEvent?.status == "待取件" && !ParcelFields.collected(rawStatus)) {
+                rawStatus = pddEvent.status
+            }
             if (latestTrace != null && (rawStatus.isEmpty() || rawStatus.all { it.isDigit() })) {
                 val tag = latestTrace.optString("statusTag").trim().takeIf { it.isNotEmpty() && it != "null" }
                 val info = latestTrace.optString("info").trim()
@@ -491,7 +497,7 @@ object JsonScan {
             }
 
             // Never store raw numeric order/shipping status codes ("4", "20", "1", etc.) as status text.
-            val status = when {
+            var status = when {
                 rawStatus.isEmpty() -> if (hasActiveOrderLogistics) "运输中" else ""
                 rawStatus.all { it.isDigit() } -> {
                     if (isCompletedOrderRow) "已签收"
@@ -502,13 +508,18 @@ object JsonScan {
             }
 
             if (pickup.isEmpty() && tracking.isEmpty()) return
-            if (pickup.isEmpty() && station.isEmpty() && status.isEmpty() && carrier.isEmpty()) return
-
-            val raw = try {
-                obj.toString().take(3000)
-            } catch (_: Throwable) {
-                ""
+            val body = obj.toString()
+            val raw = body.take(3000)
+            var eventTime = pddEvent?.time?.takeIf { it > 0 } ?: System.currentTimeMillis()
+            if (app == "cainiao") {
+                val resolved = CainiaoFacts.status(body, status, pickup)
+                if (resolved.isEmpty()) return
+                if (!(status == "SIGN" && resolved == "已签收")) status = resolved
+                val time = com.crola.pickup.store.ParcelTime
+                val signed = if (ParcelFields.collected(status)) time.signedTime(body) else 0L
+                eventTime = signed.takeIf { it > 0 } ?: time.eventTimeMs(body, fallbackTs = eventTime)
             }
+            if (pickup.isEmpty() && station.isEmpty() && status.isEmpty() && carrier.isEmpty()) return
             // Keep every observation until combine() has merged status, shelf and scan data.
             parcels += Parcel(
                 key = "", app = app, accountUid = "", accountLabel = "",
@@ -516,7 +527,8 @@ object JsonScan {
                 stationName = station, stationAddress = address,
                 carrier = carrier, trackingNo = tracking,
                 phoneTail = phoneTail, shelf = shelf, status = status,
-                updatedAt = System.currentTimeMillis(), raw = raw,
+                updatedAt = eventTime, raw = raw,
+                purchase = com.crola.pickup.model.Purchase.from(obj),
             )
         }
 
@@ -620,7 +632,7 @@ object JsonScan {
     }
 
     internal fun extractStatusFromHint(text: String): String = when {
-        ParcelFields.awaitingPickup(text) || text.contains("已到达") -> "待取件"
+        ParcelFields.awaitingPickup(text) || text.contains("已到达") || text.contains("已送达") -> "待取件"
         ParcelFields.collected(text) -> "已签收"
         text.contains("派送") || text.contains("派件") -> "派送中"
         text.contains("运输中") || text.contains("已揽收") || text.contains("离开") || text.contains("发往") -> "运输中"

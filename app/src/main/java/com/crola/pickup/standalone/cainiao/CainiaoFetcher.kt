@@ -45,6 +45,7 @@ object CainiaoFetcher {
         val tokenIssued: Boolean,
         val sessionCount: Int = -1,
         val listCount: Int = -1,
+        val loginRejected: Boolean = false,
     )
 
     private fun rejectsSession(code: String) = listOf("SESSION", "LOGIN", "ACCESS_DENIED", "USER_VALIDATE", "ILLEGAL_ACCESS")
@@ -61,6 +62,12 @@ object CainiaoFetcher {
         JSONObject().put("currentPage", 1).put("pageSize", 20),
         JSONObject(),
     )
+
+    private fun accountPage(page: Int): JSONObject {
+        val info = JSONObject().put("needFindTemporality", true).put("needAppointment", true)
+        return JSONObject().put("pageSize", 40).put("currentPage", page)
+            .put("needTemporality", true).put("needDynInfo", info.toString().replace('"', '\''))
+    }
 
     fun fetch(auth: TaobaoAuth): Outcome {
         val client = MtopClient(auth.cookieHeader)
@@ -84,7 +91,7 @@ object CainiaoFetcher {
         }
 
         if (denied) return Outcome(auth, API_SESSION, "1.0", "登录已失效", false, emptyList(),
-            "请重新登录淘宝", probes, tokenIssued, sessionCount)
+            "请重新登录淘宝", probes, tokenIssued, sessionCount, loginRejected = true)
 
         val found = ArrayList<Parcel>()
         var chosen: MtopResult? = null
@@ -94,15 +101,7 @@ object CainiaoFetcher {
 
         // Primary path: the real list endpoint (returns data.packages[]).
         try {
-            val info = JSONObject()
-                .put("needFindTemporality", true)
-                .put("needAppointment", true)
-            val page = JSONObject()
-                .put("pageSize", 40)
-                .put("currentPage", 1)
-                .put("needTemporality", true)
-                .put("needDynInfo", info.toString().replace('"', '\''))
-            val r = client.call(API_LIST_PDS, API_LIST_VERSION, page)
+            val r = client.call(API_LIST_PDS, API_LIST_VERSION, accountPage(1))
             tokenIssued = tokenIssued || r.tokenIssued
             pdsRet = r.retText()
             denied = rejectsSession(r.retCode)
@@ -116,12 +115,7 @@ object CainiaoFetcher {
                 found.addAll(ParcelParser.parsePackageList(firstPackages, auth.uid, auth.label, System.currentTimeMillis()))
                 var p = 2
                 while (p <= totalPage && p <= 5) {
-                    val next = JSONObject()
-                        .put("pageSize", 40)
-                        .put("currentPage", p)
-                        .put("needTemporality", true)
-                        .put("needDynInfo", info.toString().replace('"', '\''))
-                    val rp = client.call(API_LIST_PDS, API_LIST_VERSION, next)
+                    val rp = client.call(API_LIST_PDS, API_LIST_VERSION, accountPage(p))
                     tokenIssued = tokenIssued || rp.tokenIssued
                     if (!rp.ok) break
                     val list = rp.json?.optJSONObject("data")?.optJSONArray("packages") ?: break
@@ -175,6 +169,7 @@ object CainiaoFetcher {
             tokenIssued = tokenIssued,
             sessionCount = sessionCount,
             listCount = listCount,
+            loginRejected = denied || rejectsSession(chosen?.retCode.orEmpty()),
         )
     }
 
@@ -188,16 +183,24 @@ object CainiaoFetcher {
         auth: TaobaoAuth,
         trackingNo: String,
         sharedClient: MtopClient? = null,
+        recentByAccount: MutableMap<String, List<Parcel>>? = null,
+        onResponse: ((MtopResult) -> Unit)? = null,
     ): Parcel? {
         val tn = ParcelFields.tracking(trackingNo)
         if (tn.isEmpty() || !auth.hasLogin) return null
         val client = sharedClient ?: MtopClient(auth.cookieHeader)
         val now = System.currentTimeMillis()
-        val pieces = ArrayList<Parcel>(2)
+        val pieces = ArrayList<Parcel>(3)
+        var packageId = ""
         runCatching {
             val sRes = client.call(API_MINIAPP_SEARCH, "1.0", JSONObject().put("mailNo", tn))
+            onResponse?.invoke(sRes)
+            if (rejectsSession(sRes.retCode)) return null
             if (sRes.ok) {
-                ParcelParser.parseMiniappSearch(sRes.json, tn, auth.uid, auth.label, now)?.let { pieces.add(it) }
+                ParcelParser.parseMiniappSearch(sRes.json, tn, auth.uid, auth.label, now)?.let {
+                    pieces.add(it)
+                    packageId = ParcelParser.matchedPackageId(sRes.json, tn)
+                }
             }
         }
         runCatching {
@@ -206,10 +209,41 @@ object CainiaoFetcher {
                 "1.0",
                 JSONObject().put("mailNo", tn).put("appName", "GUOGUO"),
             )
+            onResponse?.invoke(dRes)
+            if (rejectsSession(dRes.retCode)) return ParcelParser.combineLookup(pieces, tn)
             if (dRes.ok) {
                 ParcelParser.parseDetailMailNo(dRes.json, tn, auth.uid, auth.label, now)?.let { pieces.add(it) }
             }
         }
-        return ParcelFields.combine(pieces).firstOrNull()
+        val current = ParcelParser.combineLookup(pieces, tn)
+        if (current == null && pieces.isNotEmpty()) return null
+        if (current != null && current.pickupCode.isBlank() && ParcelFields.awaitingPickup(current.status) &&
+            packageId.isNotEmpty()) {
+            // Only the ID returned by this account for this exact waybill may be used.
+            runCatching {
+                val page = listVariants().first().put("packageIdList", org.json.JSONArray().put(packageId).toString())
+                val card = client.call(API_LIST, API_LIST_VERSION, page)
+                onResponse?.invoke(card)
+                if (rejectsSession(card.retCode)) return current
+                if (card.ok) {
+                    val fields = ParcelParser.parse(card.json, auth.uid, auth.label, now)
+                    pieces.addAll(fields.filter { ParcelFields.tracking(it.trackingNo) == tn })
+                }
+            }
+        }
+        // Search and the account list may be updated at different times. After returning from
+        // Taobao check the same account's recent cards once, without importing unrelated rows.
+        val matched = ParcelParser.combineLookup(pieces, tn)
+        if (recentByAccount == null || (matched == null && pieces.isNotEmpty()) ||
+            matched != null && (matched.pickupCode.isNotBlank() || ParcelFields.collected(matched.status))) return matched
+        val recent = recentByAccount.getOrPut(auth.uid) {
+            runCatching {
+                val reply = client.call(API_LIST_PDS, API_LIST_VERSION, accountPage(1))
+                onResponse?.invoke(reply)
+                val cards = if (reply.ok) reply.json?.optJSONObject("data")?.optJSONArray("packages") else null
+                ParcelParser.parseCards(cards, auth.uid, auth.label, now)
+            }.getOrDefault(emptyList())
+        }
+        return ParcelParser.combineLookup(pieces + recent, tn)
     }
 }

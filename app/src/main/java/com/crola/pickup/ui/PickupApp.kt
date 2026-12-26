@@ -51,6 +51,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.unit.IntOffset
@@ -58,6 +59,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.zIndex
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.repeatOnLifecycle
+import com.crola.pickup.core.ImportPolicy
+import com.crola.pickup.service.ParcelImport
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.crola.pickup.store.IngestHandler
 import com.crola.pickup.ui.components.deferredScale
@@ -113,6 +117,19 @@ fun PickupApp(
     val hazeState = remember { HazeState() }
 
     LaunchedEffect(Unit) { controller.refresh(initial = true) }
+
+    val context = LocalContext.current
+    val rows = controller.allParcels
+    if (tab == AppTab.Pickup && !showSettings && activeDetail == null && pendingParcelKey.isNullOrEmpty() &&
+        controller.config.autoFetch && rows.isNotEmpty()) {
+        LaunchedEffect(lifecycleOwner, rows) {
+            lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+                if (ParcelImport.enabled(context) && rows.any { ImportPolicy.eligible(it, System.currentTimeMillis()) }) {
+                    ParcelImport.consider(context)
+                }
+            }
+        }
+    }
 
     // Support tapping a Live Activity notification to open its parcel directly.
     LaunchedEffect(pendingParcelKey, controller.parcelUis) {
@@ -183,12 +200,16 @@ fun PickupApp(
             val base = activeDetail ?: lastDetail
             val shown = base?.let { cur ->
                 val rows = if (controller.selectedUid == null) controller.defaultAllUis else controller.parcelUis
-                rows.firstOrNull { it.key == cur.key } ?: controller.parcelUis.firstOrNull { it.key == cur.key } ?: cur
+                rows.firstOrNull { it.key == cur.key }
+                    ?: rows.singleOrNull { cur.parcel.trackingNo.isNotBlank() && cur.parcel.trackingNo.equals(it.parcel.trackingNo, true) }
+                    ?: controller.parcelUis.firstOrNull { it.key == cur.key } ?: cur
             }
             if (shown != null) {
                 DetailScreen(
                     item = shown,
+                    sourceRows = rows,
                     onBack = onCloseDetail,
+                    onChanged = { controller.refresh(silent = true) },
                     onTogglePickedUp = {
                         scope.launch { controller.toggleParcelPickedUp(shown) }
                     },

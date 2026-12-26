@@ -79,6 +79,21 @@ object ParcelFields {
         return ""
     }
 
+    /** Explicitly pasted by the user. Do not match identity, login, payment or conflicting notices. */
+    fun noticeCode(text: String, tracking: String): String {
+        if (text.isBlank() || text.length > 2048 ||
+            Regex("验证码|动态码|登录|登入|密码|支付|银行|出库码|身份码|已取件|已出库|已领取|已取出").containsMatchIn(text)) return ""
+        val value = normalized(text)
+        val labelled = Regex("""(?:运单号|快递单号|物流单号|运单编号)[为是：:\s]*([A-Za-z0-9-]{6,39})""")
+        if (labelled.findAll(value).any { !it.groupValues[1].equals(tracking, true) }) return ""
+        val suffix = Regex("""(?:运单|快递|包裹|单号)尾号[为是：:\s]*([0-9]{4,8})""")
+        if (suffix.findAll(value).any { !tracking.endsWith(it.groupValues[1], true) }) return ""
+        val codes = (pickupInText.findAll(value) + pingPickupInText.findAll(value))
+            .map { pickup(it.groupValues[1]) }.filter { it.isNotBlank() }.distinct().toList()
+        val result = if (codes.isEmpty()) pickup(value) else codes.singleOrNull().orEmpty()
+        return result.takeIf { it.length >= 3 && !it.equals(tracking, true) } ?: ""
+    }
+
     private val stationInText = Regex(
         """(?:已由|已到达|存入|放至|放入|暂存至|在|到达)[【\[「\s]*([\u4e00-\u9fa5A-Za-z0-9()（）·\-]{2,28}(?:菜鸟驿站|多多驿站|兔喜生活|兔喜快递超市|妈妈驿站|丰巢快递柜|丰巢智能柜|丰巢柜|驿站|快递柜|代收点|自提点|快递超市))""",
     )
@@ -235,7 +250,9 @@ object ParcelFields {
                 shelf = prev.shelf.ifEmpty { row.shelf },
                 status = status,
                 updatedAt = maxOf(row.updatedAt, prev.updatedAt),
-                raw = prev.raw.ifEmpty { row.raw },
+                raw = if (collected(row.status) && !collected(prev.status)) row.raw.ifEmpty { prev.raw }
+                    else prev.raw.ifEmpty { row.raw },
+                purchase = if (fresh) row.purchase.fill(prev.purchase) else prev.purchase.fill(row.purchase),
             )
         }
         return byTrack.values.toList()

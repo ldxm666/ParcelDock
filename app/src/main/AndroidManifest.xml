@@ -19,6 +19,8 @@
     <queries>
         <!-- Resolve Cainiao's public launcher entry on Android 11+. -->
         <package android:name="com.cainiao.wireless" />
+        <!-- Allow resolving the user's explicitly requested Taobao mini-program link. -->
+        <package android:name="com.taobao.taobao" />
     </queries>
 
     <application

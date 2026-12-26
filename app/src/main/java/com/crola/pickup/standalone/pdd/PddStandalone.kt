@@ -20,6 +20,7 @@ import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
 import com.crola.pickup.core.JsonScan
 import com.crola.pickup.core.ParcelFields
+import com.crola.pickup.core.PddFacts
 import com.crola.pickup.hook.DeviceProfile
 import com.crola.pickup.model.Parcel
 import com.crola.pickup.standalone.WebProfiles
@@ -702,6 +703,7 @@ object PddStandalone {
     internal data class OrderEntry(
         val json: JSONObject,
         val fromUnreceived: Boolean = false,
+        val purchase: com.crola.pickup.model.Purchase = com.crola.pickup.model.Purchase.from(json),
     )
 
     internal data class ExtractedOrders(
@@ -837,7 +839,8 @@ object PddStandalone {
                     bySn[sn] = entry
                 } else {
                     val bestJson = if (orderScore(o) > orderScore(prev.json)) o else prev.json
-                    bySn[sn] = OrderEntry(bestJson, prev.fromUnreceived || unreceived)
+                    bySn[sn] = OrderEntry(bestJson, prev.fromUnreceived || unreceived,
+                        prev.purchase.fill(entry.purchase))
                 }
             }
             // Also flatten nested split sub-orders (`OrderItem.p` inside `orders`).
@@ -982,8 +985,9 @@ object PddStandalone {
                     val prev = merged[sn]
                     if (prev == null) {
                         merged[sn] = e
-                    } else if (!prev.fromUnreceived && e.fromUnreceived) {
-                        merged[sn] = e
+                    } else {
+                        val preferred = if (!prev.fromUnreceived && e.fromUnreceived) e else prev
+                        merged[sn] = preferred.copy(purchase = prev.purchase.fill(e.purchase))
                     }
                 }
             }
@@ -1155,21 +1159,23 @@ object PddStandalone {
 
             var tn = ParcelFields.trackingFrom(shipping).ifEmpty { meta.trackingNo }
             val tracesArr = shipping?.optJSONArray("traces")
-            val latest = tracesArr?.optJSONObject(0)
+            val latestEvent = PddFacts.latest(tracesArr)
+            val latest = latestEvent?.row
             val rawStatus = latest?.optString("statusTag")?.takeIf { it.isNotEmpty() && it != "null" }
                 ?: shipping?.optString("shipping_status").orEmpty()
             val latestInfo = latest?.optString("info").orEmpty()
-            val latestTimeMs = ParcelTime.parseDateTime(latest?.optString("time"))
+            val latestTimeMs = latestEvent?.time ?: 0L
             val eventTs = when {
                 latestTimeMs > 0L -> latestTimeMs
                 orderTsMs > 0L -> orderTsMs
                 else -> now
             }
             val status = when {
+                latestEvent != null && latestEvent.status.isNotEmpty() -> latestEvent.status
+                ParcelFields.awaitingPickup(latestInfo) -> "待取件"
                 rawStatus.isNotEmpty() && !rawStatus.all { it.isDigit() } -> rawStatus
                 meta.hintStatus.isNotEmpty() && shipping == null -> meta.hintStatus
                 ParcelFields.collected(latestInfo) -> "已签收"
-                ParcelFields.awaitingPickup(latestInfo) -> "待取件"
                 meta.hintStatus.isNotEmpty() -> meta.hintStatus
                 orderCompleted -> "已签收"
                 latestInfo.contains("暂无物流") -> "已发货"
@@ -1276,6 +1282,7 @@ object PddStandalone {
                     status = status,
                     updatedAt = eventTs,
                     raw = raw.take(8000),
+                    purchase = entry.purchase,
                 )
             )
         }
@@ -1335,6 +1342,8 @@ object PddStandalone {
                 p.copy(
                     accountLabel = label.ifEmpty { prev.accountLabel },
                     pickupCode = if (keepCode) prev.pickupCode else p.pickupCode,
+                    status = if (keepCode && com.crola.pickup.core.StationMatch.tentative(p) &&
+                        ParcelFields.awaitingPickup(prev.status)) prev.status else p.status,
                     barcode = p.barcode.ifEmpty { prev.barcode },
                     codeType = if (keepCode) prev.codeType else p.codeType,
                     stationName = p.stationName.ifEmpty { prev.stationName },
@@ -1379,7 +1388,7 @@ object PddStandalone {
             }
         }
         if (hookTok.isNotEmpty() && seen.add(hookTok)) {
-            val uid = db.accounts().firstOrNull { it.app == APP && it.uid.isNotEmpty() }?.uid.orEmpty()
+            val uid = creds.singleOrNull { it.token == hookTok }?.uid.orEmpty()
             tokens.add(Triple(uid, hookTok, false))
         }
         for (c in creds) {
@@ -1504,6 +1513,7 @@ object PddStandalone {
                             status = resolvedStatus,
                             updatedAt = now,
                             raw = item.toString().take(3000),
+                            purchase = com.crola.pickup.model.Purchase.from(item),
                         )
                     )
                 }
@@ -1577,6 +1587,7 @@ object PddStandalone {
                             status = if (code.isNotEmpty()) "待取件" else "运输中",
                             updatedAt = ts,
                             raw = item.toString().take(3000),
+                            purchase = com.crola.pickup.model.Purchase.from(item),
                         )
                     )
                 }
@@ -1610,6 +1621,7 @@ object PddStandalone {
                             status = "已取件",
                             updatedAt = if (ts > 0L) ts else now,
                             raw = item.toString().take(3000),
+                            purchase = com.crola.pickup.model.Purchase.from(item),
                         )
                     )
                 }
@@ -1793,7 +1805,7 @@ object PddStandalone {
 
     /**
      * 遍历 credentials("pdd") 的所有账号，优先使用 Hook 采集的原生 App AccessToken（同会话不顶号）。
-     * 若某条 H5 凭证失效但本地存在最新的 Hook App Token，则自动回退到 Hook App Token 并升级该凭证。
+     * 不同账号分别同步，未明确归属的会话不可覆盖其他账号。
      */
     fun fetchAndStoreAll(ctx: Context, onlyUid: String? = null): List<AccountFetch> {
         val db = PickupDb.get(ctx)
@@ -1803,7 +1815,8 @@ object PddStandalone {
             .sortedBy { kindPriority(it.kind) }
             .toMutableList()
         if (creds.isEmpty() && onlyUid == null && hookTok.isNotEmpty()) {
-            val fallbackUid = db.accounts().firstOrNull { it.app == APP && it.uid.isNotEmpty() }?.uid ?: "hook_default"
+            if (db.accounts().count { it.app == APP } > 1) return emptyList()
+            val fallbackUid = "hook_default"
             creds.add(
                 com.crola.pickup.store.CredentialRow(
                     app = APP,
@@ -1824,20 +1837,8 @@ object PddStandalone {
             }
             try {
                 val session = Session(c.token, c.uid, "", c.kind)
-                var (res, list) = fetchAccount(ctx, session, label)
-                // If an older H5 token was kicked out by PDD App login, automatically retry with
-                // the live Hook-captured App AccessToken (zero kickout, same session as PDD App).
-                if (res.error.isNotEmpty() && list.isEmpty() &&
-                    !isHookAppKind(c.kind) && hookTok.isNotEmpty() && hookTok != c.token
-                ) {
-                    val hookSession = Session(hookTok, c.uid, "", "pdd_access_token")
-                    val (hookRes, hookList) = fetchAccount(ctx, hookSession, label)
-                    if (hookRes.error.isEmpty() || hookList.isNotEmpty()) {
-                        res = hookRes
-                        list = hookList
-                        db.upsertCredential(APP, c.uid, hookTok, "pdd_access_token", System.currentTimeMillis())
-                    }
-                }
+                // Never retry one user's order query with a different, unbound device session.
+                val (res, list) = fetchAccount(ctx, session, label)
                 if (list.isNotEmpty()) storeMerged(db, c.uid, label, list)
                 if (res.error.isEmpty() || list.isNotEmpty()) {
                     db.upsertAccount(APP, c.uid, c.label, "", System.currentTimeMillis())

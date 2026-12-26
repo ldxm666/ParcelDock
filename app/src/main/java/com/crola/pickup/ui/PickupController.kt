@@ -15,6 +15,7 @@ import com.crola.pickup.model.Parcel
 import com.crola.pickup.standalone.cainiao.CainiaoOutbound
 import com.crola.pickup.standalone.pdd.PddStandalone
 import com.crola.pickup.store.AccountRow
+import com.crola.pickup.store.CainiaoView
 import com.crola.pickup.store.CredentialRow
 import com.crola.pickup.store.PickupDb
 import kotlinx.coroutines.Dispatchers
@@ -59,6 +60,7 @@ class PickupController(
 
     private data class Snapshot(
         val accounts: List<AccountRow>,
+        val views: List<CainiaoView>,
         val parcels: List<Parcel>,
         val parcelUis: List<ParcelUi>,
         val allViewUis: List<ParcelUi>,
@@ -71,6 +73,8 @@ class PickupController(
         val credentials: List<CredentialRow>,
     )
 
+    var cainiaoViews by mutableStateOf(emptyList<CainiaoView>())
+        private set
     var accounts by mutableStateOf(emptyList<AccountRow>())
         private set
     var allParcels by mutableStateOf(emptyList<Parcel>())
@@ -120,7 +124,7 @@ class PickupController(
     }
 
     private val selectedCainiaoUid: String?
-        get() = selectedUid?.takeIf { uid -> accounts.any { it.uid == uid && it.app == Apps.CAINIAO } }
+        get() = accounts.firstOrNull { it.selectionKey == selectedUid && it.app == Apps.CAINIAO }?.uid
 
     private fun cainiaoOutbound(now: Long): OutboundCodeInfo {
         val uid = selectedCainiaoUid
@@ -188,7 +192,7 @@ class PickupController(
 
     /** Zero-latency re-filter; an account that vanished after a refresh falls back to "全部". */
     fun select(uid: String?) {
-        val next = if (uid == null) null else uid.takeIf { u -> accounts.any { it.uid == u } }
+        val next = if (uid == null) null else uid.takeIf { u -> accounts.any { it.selectionKey == u } }
         if (next != selectedUid) selectedUid = next
     }
 
@@ -204,13 +208,9 @@ class PickupController(
         val attempt = withContext(Dispatchers.IO) {
             runCatching {
                 runCatching { db.pruneExpiredParcels() }
-                val accs = db.accounts()
                 val rawParcels = db.parcels(null)
-                val uis = ArrayList<ParcelUi>(rawParcels.size)
-                // rawParcels is already ordered by updated_at DESC from SQLite.
-                for (p in rawParcels) {
-                    uis.add(p.toUi())
-                }
+                val views = db.cainiaoViews()
+                val (accs, uis) = presentAccounts(db.accounts(), rawParcels, views)
                 val dedupedAll = deduplicateAcrossApps(uis)
                 val ready = ArrayList<ParcelUi>()
                 val transit = ArrayList<ParcelUi>()
@@ -226,6 +226,7 @@ class PickupController(
                 }
                 Snapshot(
                     accounts = accs,
+                    views = views,
                     parcels = rawParcels,
                     parcelUis = uis,
                     allViewUis = dedupedAll,
@@ -256,7 +257,8 @@ class PickupController(
         val snap = attempt.getOrThrow()
         if (error != null) error = null
         if (accounts != snap.accounts) accounts = snap.accounts
-        val parcelsChanged = allParcels != snap.parcels
+        val parcelsChanged = allParcels != snap.parcels || cainiaoViews != snap.views || parcelUis != snap.parcelUis
+        if (cainiaoViews != snap.views) cainiaoViews = snap.views
         if (parcelsChanged) {
             allParcels = snap.parcels
             parcelUis = snap.parcelUis
@@ -269,7 +271,7 @@ class PickupController(
         if (config != snap.config) config = snap.config
         if (counts != snap.counts) counts = snap.counts
         if (credentials != snap.credentials) credentials = snap.credentials
-        val nextSelected = selectedUid?.takeIf { u -> snap.accounts.any { it.uid == u } }
+        val nextSelected = selectedUid?.takeIf { u -> snap.accounts.any { it.selectionKey == u } }
         if (nextSelected != selectedUid) selectedUid = nextSelected
         if (loading) loading = false
         if (refreshing) refreshing = false
@@ -298,9 +300,46 @@ class PickupController(
         refresh(initial = false)
     }
 
+    suspend fun setJoined(pair: CainiaoView, joined: Boolean) {
+        withContext(Dispatchers.IO) { db.setJoined(pair, joined) }
+        if (joined && selectedUid == Apps.CAINIAO + "|" + pair.hook) selectedUid = Apps.CAINIAO + "|" + pair.web
+        refresh(silent = true)
+    }
+
+    /** Map only the UI projection. Source rows, keys and both sync identities remain untouched. */
+    internal fun presentAccounts(
+        accounts: List<AccountRow>, parcels: List<Parcel>, views: List<CainiaoView>,
+    ): Pair<List<AccountRow>, List<ParcelUi>> {
+        val sources = accounts.filter { it.app == Apps.CAINIAO }.associateBy { it.uid }
+        val pairs = views.filter { it.joined && it.web in sources && it.hook in sources }
+        if (pairs.isEmpty()) return accounts to parcels.map { it.toUi() }
+        val hookToWeb = pairs.associate { it.hook to it.web }
+        val webToHook = pairs.associate { it.web to it.hook }
+        val grouped = ArrayList<ParcelUi>()
+        val others = ArrayList<ParcelUi>()
+        for (row in parcels) {
+            val web = if (row.app == Apps.CAINIAO) hookToWeb[row.accountUid] ?: row.accountUid else null
+            if (web == null || web !in webToHook) {
+                others.add(row.toUi())
+            } else {
+                grouped.add(row.copy(accountUid = web, accountLabel = sources.getValue(web).label).toUi())
+            }
+        }
+        val unique = deduplicateAcrossApps(grouped)
+        val sizes = unique.groupingBy { it.accountUid }.eachCount()
+        val shown = accounts.mapNotNull { account ->
+            if (account.app != Apps.CAINIAO) return@mapNotNull account
+            if (account.uid in hookToWeb) return@mapNotNull null
+            val hook = webToHook[account.uid]?.let { sources[it] } ?: return@mapNotNull account
+            account.copy(phone = account.phone.ifBlank { hook.phone }, lastSeen = maxOf(account.lastSeen, hook.lastSeen),
+                parcelCount = sizes[account.uid] ?: 0)
+        }.sortedByDescending { it.lastSeen }
+        return shown to (others + unique).sortedByDescending { it.parcel.updatedAt }
+    }
+
     suspend fun deleteAccount(app: String, uid: String) {
         withContext(Dispatchers.IO) { db.deleteAccount(app, uid) }
-        if (selectedUid == uid) selectedUid = null
+        if (selectedUid == "$app|$uid") selectedUid = null
         refresh(initial = false)
     }
 
@@ -476,7 +515,15 @@ class PickupController(
             val (base, extra) = if (richnessScore(first) >= richnessScore(second)) {
                 first.parcel to second.parcel
             } else second.parcel to first.parcel
+            val market = listOf(base, extra).firstOrNull { it.app in setOf(Apps.PDD, Apps.JD, Apps.DOUYIN) }
+            val purchase = market?.let {
+                val info = it.purchase.fill(if (it === base) extra.purchase else base.purchase)
+                info.copy(platform = it.purchase.label(it.app))
+            } ?: base.purchase.fill(extra.purchase)
             val combined = base.copy(
+                purchase = purchase,
+                note = base.note.ifBlank { extra.note },
+                coverId = base.coverId.ifBlank { extra.coverId },
                 trackingNo = base.trackingNo.ifBlank { extra.trackingNo },
                 pickupCode = base.pickupCode.ifBlank { extra.pickupCode },
                 stationName = base.stationName.ifBlank { extra.stationName },
@@ -496,7 +543,8 @@ class PickupController(
             val choices = byTrack.getOrPut(tn) { ArrayList() }
             val index = choices.singleOrNull { idx ->
                 val prev = out[idx].parcel
-                prev.app != ui.parcel.app || prev.accountUid == ui.accountUid
+                (prev.app != ui.parcel.app || prev.accountUid == ui.accountUid) &&
+                    (prev.phoneTail.isBlank() || ui.parcel.phoneTail.isBlank() || prev.phoneTail == ui.parcel.phoneTail)
             }
             if (index == null) choices.add(i) else merge(index, i)
         }
