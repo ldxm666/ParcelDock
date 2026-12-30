@@ -128,12 +128,17 @@ fun Parcel.metaLine(): String {
     return parts.joinToString(" · ").ifEmpty { "快递信息待更新" }
 }
 
-fun Parcel.placeLine(): String =
-    stationName.ifEmpty {
-        stationAddress.takeIf(::isUsableStationAddress).orEmpty().ifEmpty {
-            canonicalCarrier(carrier).ifEmpty { "快递包裹" }
-        }
-    }
+fun Parcel.placeLine(): String {
+    val addr = stationAddress.trim()
+    // Prefer the concrete station address (e.g. "XX小区3栋架空层丰巢柜") over the generic
+    // station name ("丰巢快递柜"): only when it really looks like a pickup point (or no name at all),
+    // so a plain home delivery address doesn't replace the station title.
+    val addrIsStation = isUsableStationAddress(addr) &&
+        (stationName.isEmpty() || STATION_ADDR_HINTS.any { addr.contains(it) })
+    return addr.takeIf { addrIsStation }.orEmpty()
+        .ifEmpty { stationName }
+        .ifEmpty { canonicalCarrier(carrier).ifEmpty { "快递包裹" } }
+}
 
 fun Parcel.appStatusLine(): String {
     val base = appLabel(app)
