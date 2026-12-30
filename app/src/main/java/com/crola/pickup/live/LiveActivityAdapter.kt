@@ -165,7 +165,7 @@ internal object LiveNotificationSupport {
             sb.setSpan(RelativeSizeSpan(1.06f), codeStart, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
 
             val tail = buildList(3) {
-                if (item.station.isNotEmpty()) add(item.station.take(14))
+                if (item.station.isNotEmpty()) add(item.station.take(24))
                 if (item.carrier.isNotEmpty() && !item.station.contains(item.carrier)) add(item.carrier)
                 if (item.shelf.isNotEmpty()) add("货架${item.shelf}")
             }.joinToString(" · ")
@@ -192,7 +192,7 @@ internal object LiveNotificationSupport {
         val shown = payload.items.take(4)
         val lines = shown.map { item ->
             val code = item.pickupCode.ifEmpty { "待取" }
-            val stn = item.station.ifEmpty { item.carrier }.take(14)
+            val stn = item.station.ifEmpty { item.carrier }.take(24)
             if (stn.isNotEmpty()) "$code  $stn" else code
         }
         val extra = payload.items.size - shown.size
@@ -234,9 +234,11 @@ internal object LiveNotificationSupport {
                 if (i < items.size) {
                     val it = items[i]
                     val code = it.pickupCode.ifEmpty { "待取" }
+                    // 单行卡片：具体柜位地址（如「XX小区3栋架空层丰巢柜」）较长时不再拼快递公司，避免地址被 ellipsize 截断。
                     val place = buildList(2) {
                         if (it.station.isNotEmpty()) add(it.station)
-                        if (it.carrier.isNotEmpty() && !it.station.contains(it.carrier)) add(it.carrier)
+                        val roomForCarrier = it.station.length <= 12
+                        if (it.carrier.isNotEmpty() && !it.station.contains(it.carrier) && roomForCarrier) add(it.carrier)
                     }.joinToString(" · ").ifEmpty { "快递包裹" }
                     rv.setViewVisibility(rowIds[i], View.VISIBLE)
                     rv.setTextViewText(codeIds[i], code)
